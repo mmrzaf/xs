@@ -331,3 +331,7 @@ internal/jsonx      JSON-with-comments helpers
 internal/testutil   fakes and helpers used only by tests
 ```
 
+## License
+
+MIT. See [LICENSE](LICENSE).
+
