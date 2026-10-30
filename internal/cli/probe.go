@@ -173,7 +173,7 @@ func (a *app) probeNames(ctx context.Context, names []string, opts probeOptions,
 	if err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(a.errOut, "probing %d outbound(s) through %s ...\n", len(unique), opts.url)
+	fmt.Fprintf(a.errOut, "probing %d outbound(s) ...\n", len(unique))
 	if stability != nil {
 		mode := opts.stabilityMode
 		if mode == "" || mode == "both" {

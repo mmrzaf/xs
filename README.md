@@ -162,7 +162,7 @@ not just a TCP connection to the server port.
 
 ```
 $ xs probe
-probing 3 outbound(s) through https://www.gstatic.com/generate_204 ...
+probing 3 outbound(s) ...
    NAME        STATUS  LATENCY  DETAIL
 *  nl-reality  ok      212ms
    de-ws-cdn   ok      348ms
@@ -183,7 +183,7 @@ servers answer quickly and then collapse after a few hundred kilobytes. Add
 
 ```
 $ xs probe --stability
-probing 3 outbound(s) through https://www.gstatic.com/generate_204 ...
+probing 3 outbound(s) ...
 stability: down+up, 2 MiB per direction, 5 samples, parallel 1
    NAME        STATUS  LATENCY  DOWN       UP         JITTER  VERDICT    DETAIL
  * nl-reality  ok      212ms    14.2 MB/s  9.8 MB/s   4ms     stable     -
