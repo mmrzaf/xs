@@ -31,7 +31,7 @@ func (a *app) cmdUse(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		results, err := a.probeNames(ctx, pos, opts, stability)
+		results, err := a.probeNames(ctx, pos, opts, stability, true)
 		if err != nil {
 			return err
 		}

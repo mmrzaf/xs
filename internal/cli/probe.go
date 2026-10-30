@@ -6,7 +6,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
+	"os"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -78,7 +80,7 @@ func (a *app) cmdProbe(ctx context.Context, args []string) error {
 	if opts.baseline && stability == nil {
 		return usagef("--baseline requires --stability")
 	}
-	results, err := a.probeNames(ctx, names, opts, stability)
+	results, err := a.probeNames(ctx, names, opts, stability, !*asJSON)
 	if err != nil {
 		return err
 	}
@@ -122,7 +124,7 @@ func (o *probeOptions) stabilityDefaults(flags *flag.FlagSet) {
 }
 
 // probeNames probes the named outbounds, or all of them when names is empty.
-func (a *app) probeNames(ctx context.Context, names []string, opts probeOptions, stability *probe.Stability) ([]probe.Result, error) {
+func (a *app) probeNames(ctx context.Context, names []string, opts probeOptions, stability *probe.Stability, showProgress bool) ([]probe.Result, error) {
 	if !isHTTPURL(opts.url) {
 		return nil, usagef("invalid --url %q (expected an http:// or https:// URL)", opts.url)
 	}
@@ -186,11 +188,34 @@ func (a *app) probeNames(ctx context.Context, names []string, opts probeOptions,
 		Timeout:   opts.timeout,
 		Attempts:  opts.attempts,
 		Stability: stability,
-		OnResult: func(r probe.Result) {
-			fmt.Fprintf(a.errOut, "  %s: %s\n", r.Name, progressLine(r))
-		},
 	}
-	return p.ProbeAll(ctx, unique, outbounds, opts.parallel), nil
+	// On a terminal, show one line that is overwritten as outbounds finish;
+	// the sorted table is the only place results are actually printed. When
+	// stderr is not a terminal, stay quiet until the table.
+	progress := showProgress && isTerminal(a.errOut)
+	done := 0
+	p.OnResult = func(r probe.Result) {
+		if !progress {
+			return
+		}
+		done++
+		fmt.Fprintf(a.errOut, "\rprobing %d/%d: %s %s\x1b[K", done, len(unique), r.Name, r.State())
+	}
+	results := p.ProbeAll(ctx, unique, outbounds, opts.parallel)
+	if progress {
+		fmt.Fprint(a.errOut, "\r\x1b[K")
+	}
+	return results, nil
+}
+
+// isTerminal reports whether w is a character device.
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
 // stabilitySettings validates the stability flags and builds the test
@@ -386,27 +411,6 @@ func transferFailure(direction string, t *probe.Transfer) string {
 	s := fmt.Sprintf("%s: %s after %s", direction, t.Err, formatBytes(t.Bytes))
 	if t.Elapsed > 0 {
 		s += fmt.Sprintf(" (%s)", formatRate(float64(t.Bytes)/t.Elapsed.Seconds()))
-	}
-	return s
-}
-
-func progressLine(r probe.Result) string {
-	if !r.OK {
-		return "fail (" + r.Err + ")"
-	}
-	s := fmt.Sprintf("ok %s", formatLatency(r))
-	if r.Down != nil || r.Up != nil {
-		var parts []string
-		if r.Down != nil {
-			parts = append(parts, "down "+formatSpeed(r.Down))
-		}
-		if r.Up != nil {
-			parts = append(parts, "up "+formatSpeed(r.Up))
-		}
-		s += ", " + strings.Join(parts, ", ")
-	}
-	if r.Jitter != nil && r.Jitter.Failures > 0 {
-		s += fmt.Sprintf(", %d/%d lost", r.Jitter.Failures, r.Jitter.Samples)
 	}
 	return s
 }

@@ -171,8 +171,9 @@ probing 3 outbound(s) through https://www.gstatic.com/generate_204 ...
 
 The latency is a cold request, including the handshake. `--attempts` (default
 2) retries a failed request and keeps the best time; a partial failure is shown
-as `212ms (1/2)`. Progress for each completed outbound goes to stderr while
-the table is printed at the end.
+as `212ms (1/2)`. On a terminal a single status line updates as outbounds
+finish; the sorted table is the only place results are printed. When stderr is
+not a terminal, or with `--json`, no progress is shown.
 
 ### Stability
 
