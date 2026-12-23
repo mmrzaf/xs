@@ -11,8 +11,8 @@ import (
 	"os"
 )
 
-// stripComments removes // line comments and /* block */ comments from JSON
-// text. Xray accepts commented configs, so xs reads them as well. String
+// stripComments removes // and # line comments and /* block */ comments from
+// JSON text. Xray accepts commented configs, so xs reads them as well. String
 // literals are left untouched.
 func stripComments(src []byte) []byte {
 	out := make([]byte, 0, len(src))
@@ -33,7 +33,7 @@ func stripComments(src []byte) []byte {
 		case c == '"':
 			inString = true
 			out = append(out, c)
-		case c == '/' && i+1 < len(src) && src[i+1] == '/':
+		case c == '#', c == '/' && i+1 < len(src) && src[i+1] == '/':
 			for i < len(src) && src[i] != '\n' {
 				i++
 			}
