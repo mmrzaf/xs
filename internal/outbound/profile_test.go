@@ -1,8 +1,12 @@
-package outbound
+package outbound_test
 
-import "testing"
+import (
+	"testing"
 
-func TestProfileFromDocAndMerge(t *testing.T) {
+	"xs/internal/outbound"
+)
+
+func TestChainMerge(t *testing.T) {
 	exit := map[string]any{
 		"tag":      "exit",
 		"protocol": "vless",
@@ -12,9 +16,9 @@ func TestProfileFromDocAndMerge(t *testing.T) {
 		},
 	}
 	warp := map[string]any{"tag": "warp", "protocol": "masque"}
-	p, ok := ProfileFromDoc(map[string]any{"chain": []any{exit, warp}})
-	if !ok || p.ChainLen() != 2 || p.Primary()["tag"] != "exit" {
-		t.Fatalf("profile = %+v, ok=%v", p, ok)
+	p, err := outbound.ReadProfile(map[string]any{"chain": []any{exit, warp}})
+	if err != nil || len(p.Outbounds) != 2 || p.Primary()["tag"] != "exit" {
+		t.Fatalf("profile = %+v, %v", p, err)
 	}
 
 	base := map[string]any{
@@ -24,7 +28,7 @@ func TestProfileFromDocAndMerge(t *testing.T) {
 			map[string]any{"tag": "direct", "protocol": "freedom"},
 		},
 	}
-	cfg := MergeProfile(base, p)
+	cfg := outbound.Merge(base, p)
 	outs := cfg["outbounds"].([]any)
 	if len(outs) != 3 {
 		t.Fatalf("merged outbounds = %v", outs)
@@ -37,14 +41,17 @@ func TestProfileFromDocAndMerge(t *testing.T) {
 	}
 }
 
-func TestProfileFromDocRejectsBadShapes(t *testing.T) {
+func TestReadProfileRejectsBadShapes(t *testing.T) {
 	for name, doc := range map[string]map[string]any{
 		"empty chain":             {"chain": []any{}},
 		"not an object":           {"chain": []any{"x"}},
 		"object without protocol": {"chain": []any{map[string]any{"tag": "x"}}},
 		"no chain or protocol":    {"tag": "x"},
+		"chain is not a list":     {"chain": "x"},
+		"support without a tag":   {"chain": []any{map[string]any{"protocol": "vless"}, map[string]any{"protocol": "masque"}}},
+		"support tagged proxy":    {"chain": []any{map[string]any{"protocol": "vless"}, map[string]any{"protocol": "masque", "tag": "proxy"}}},
 	} {
-		if _, ok := ProfileFromDoc(doc); ok {
+		if _, err := outbound.ReadProfile(doc); err == nil {
 			t.Errorf("%s: accepted %v", name, doc)
 		}
 	}

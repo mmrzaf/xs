@@ -1,35 +1,38 @@
 package cli
 
 import (
+	"context"
 	"errors"
-	"flag"
 	"fmt"
 )
 
-func (a *app) cmdBack(args []string) error {
-	flags := flag.NewFlagSet("back", flag.ContinueOnError)
-	checkFlag := flags.Bool("check", false, "wait for the service and verify that it passes traffic after switching")
-	pos, err := a.parse("back [--check]", flags, args)
+func (a *app) cmdBack(ctx context.Context, args []string) error {
+	var check checkOptions
+	flags := newFlags("back")
+	check.register(flags)
+	if err := a.parseNone(flags, args); err != nil {
+		return err
+	}
+	if err := check.validate(flags); err != nil {
+		return err
+	}
+	restarted, err := a.newSwitcher(check).Apply(ctx, func() ([]byte, error) {
+		prev, err := a.store.ReadPrev()
+		if err == nil && prev == nil {
+			err = errors.New("there is no previous config to go back to")
+		}
+		return prev, err
+	})
 	if err != nil {
 		return err
 	}
-	if len(pos) > 0 {
-		return usagef("back takes no arguments")
-	}
-	prev, err := a.store.ReadPrev()
-	if err != nil {
-		return err
-	}
-	if prev == nil {
-		return errors.New("there is no previous config to go back to")
-	}
-	if _, err := a.newSwitcher(*checkFlag).Apply(prev); err != nil {
-		return err
+	message := "restored the previous config"
+	if !restarted {
+		message = "the previous config is the same as the current one"
 	}
 	if name := a.store.Active(); name != "" {
-		fmt.Fprintf(a.out, "restored the previous config (now using %s)\n", name)
-	} else {
-		fmt.Fprintln(a.out, "restored the previous config")
+		message += fmt.Sprintf(" (using %s)", name)
 	}
+	fmt.Fprintln(a.out, message)
 	return nil
 }

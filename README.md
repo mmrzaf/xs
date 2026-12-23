@@ -8,6 +8,10 @@ two into `config.json`, validates it, and restarts the xray systemd user
 service. It is a short-lived command: no daemon, no database, no state of its
 own beyond the files in the Xray config directory.
 
+What it deliberately does not do: run or update xray, edit routing rules, fetch
+subscriptions, manage the system-wide service, or switch by itself. A timer that
+runs `xs use --fastest` is the way to automate it.
+
 ## Install
 
 ```sh
@@ -16,7 +20,8 @@ make install          # builds and copies xs to ~/.local/bin
 go build -buildvcs=false -o xs ./cmd/xs
 ```
 
-Requires Go 1.22 or newer to build. The binary has no dependencies.
+Requires Go 1.22 or newer to build, and Linux with systemd 251 or newer to run.
+The binary has no other dependencies than xray itself.
 
 ## Layout
 
@@ -36,12 +41,15 @@ Requires Go 1.22 or newer to build. The binary has no dependencies.
 - `config.json` is `base.json` with the chosen outbound placed first in
   `outbounds` (Xray uses the first outbound as the default route). Other
   outbounds in `base.json`, such as `direct` and `block`, are kept.
-- The active outbound is found by comparing `config.json` with the stored
-  outbounds, so there is no separate state file.
+- The active outbound is found by comparing the outbounds in `config.json` with
+  the stored ones, so there is no separate state file.
 - A file may also be a chain profile: `{"chain": [outbound, ...]}`. The first
   outbound carries traffic; later outbounds support it, for example a WARP first
-  hop named by `sockopt.dialerProxy`. `use` places the first as `proxy` and keeps
-  the support outbounds; `probe` includes all of them.
+  hop named by `sockopt.dialerProxy`. The support outbounds keep their tags and
+  replace outbounds of `base.json` with the same tag.
+- A first hop that several servers share can live in `base.json` instead.
+  `use` refuses an outbound that dials through a tag defined in neither place:
+  xray itself accepts such a config and then fails every connection.
 
 ## Getting started with an existing folder
 
@@ -53,12 +61,13 @@ xs ls
 xs use nl-reality
 ```
 
-`import` takes the proxy outbound out of each file and stores it under the
-file's name. When `base.json` does not exist yet, it is created from the first
-file: the proxy outbound is removed, and routing rules that pointed at its old
-tag are changed to `proxy`. An outbound identical to one already stored is
-skipped, which is how a hand-copied `config.json` is ignored. Files may contain
-`//` and `/* */` comments, as Xray allows.
+`import` takes the proxy outbound out of each file, together with the outbounds
+it dials through, and stores it under the file's name. When `base.json` does not
+exist yet, it is created from the first file: the imported outbounds are removed,
+and routing rules that pointed at the proxy outbound's old tag are changed to
+`proxy`. An outbound identical to one already stored is skipped, which is how a
+hand-copied `config.json` is ignored. Files may contain `//`, `#` and `/* */`
+comments, as Xray allows.
 
 The systemd user unit has to start xray with the generated file:
 
@@ -83,19 +92,22 @@ To keep the service running after logout and start it at boot, run
 
 | Command | What it does |
 | --- | --- |
-| `xs add [name] <link\|file>` | Add an outbound from a `vless://` link, a bare outbound JSON file, or a complete Xray config. The name defaults to the link's `#fragment` or the file name. `--force` replaces an existing one. |
+| `xs add [name] <link\|file\|->` | Add an outbound from a `vless://` link, a JSON file (a bare outbound, a chain, or a complete Xray config), or either of those on standard input. The name defaults to the link's `#fragment` or the file name. `--force` replaces an existing one. |
 | `xs import <config>...` | Import the proxy outbound of complete Xray configs and create `base.json` if it is missing. `--force` replaces existing outbounds. |
-| `xs ls` | List outbounds. `*` marks the active one. |
-| `xs use <name>` | Switch to an outbound and restart the service. The name may be abbreviated. |
-| `xs use --check <name>` | Also wait for the service to stay up and verify that it passes traffic. |
-| `xs use --fastest [name...]` | Probe the outbounds (all by default) and switch to the fastest reachable one. |
+| `xs ls` | List outbounds. `*` marks the active one, `+chain` one with support outbounds. |
+| `xs use <name>` | Switch to an outbound and restart the service. |
+| `xs use --fastest [name...]` | Probe the outbounds (all by default) and switch when one is clearly faster than the active one. |
 | `xs back` | Return to the previous config. Running it again switches forward again. |
-| `xs probe [name...]` | Test outbounds and print status and latency, optionally with throughput and jitter. Names may be abbreviated. |
-| `xs probe --stability [name...]` | Also transfer bulk data in both directions and sample the connection after the load. |
-| `xs probe --json [name...]` | Print the results as JSON instead of a table. |
-| `xs use --fastest --stability [name...]` | Pick the outbound with the best sustained throughput instead of the lowest latency. |
-| `xs doctor` | Check the config directory, outbounds, xray binary, service and generated config. |
-| `xs rm <name>...` | Remove outbounds. Names may be abbreviated. The active outbound needs `--force`. |
+| `xs probe [name...]` | Test outbounds and print status and latency. `--stability` adds throughput and jitter, `--json` prints JSON instead of a table. |
+| `xs doctor` | Check the config directory, outbounds, xray binary, service and generated config, and say how to fix what is wrong. |
+| `xs rm <name>...` | Remove outbounds. The active one needs `--force`. |
+
+`xs help <command>` lists a command's options.
+
+`add` and `import` check every outbound with xray before storing it, so a link
+that your xray version no longer supports is refused with xray's reason. A link
+on the command line ends up in the shell history; `xs add -` reads it from
+standard input instead, for example `wl-paste | xs add -`.
 
 Options that go before the command:
 
@@ -104,35 +116,37 @@ Options that go before the command:
 | `--dir DIR` | `XS_DIR` | `$XDG_CONFIG_HOME/xray`, i.e. `~/.config/xray` |
 | `--xray-bin PATH` | `XS_XRAY_BIN` | `xray` on `PATH`, then `~/.local/bin/xray` |
 | `--service NAME` | `XS_SERVICE` | `xray` |
-| `--settle D` | | `5s` |
-| `--verify-url URL` | | `https://www.gstatic.com/generate_204` |
 
-`--settle` and `--verify-url` only apply when `use` or `back` is given
-`--check`.
+`use` and `back` accept `--check`, and with it `--settle` (default `5s`) and
+`--verify-url` (default `https://www.gstatic.com/generate_204`, empty to skip the
+traffic check).
 
 `probe` and `use --fastest` accept `--url` (default
 `https://www.gstatic.com/generate_204`), `--timeout` (default `5s`),
 `--parallel` (default `8`) and `--attempts` (default `2`). The `--stability`
 options are described below.
 
+Exit codes: `0` success, `1` failure, `2` wrong usage, `130` interrupted.
 `xs probe` exits with `1` when no outbound is reachable. A reachable outbound
 whose bulk transfer fails is still printed as `ok` in STATUS; the VERDICT and
 DETAIL columns explain what happened.
 
 ### Abbreviated names
 
-`use`, `probe`, and `rm` accept an exact outbound name or any unique part of
-one. Matching is case-insensitive. An exact name wins; otherwise a single
-substring match is used. If several names match, xs lists them and changes
-nothing:
+`use` and `probe` accept an exact outbound name or any unique part of one, in any
+case. An exact name wins; otherwise a single substring match is used. If several
+names match, xs lists them and changes nothing:
 
 ```sh
-xs use 155
-# xs: "155" matches more than one outbound:
-#   zardasht-155-reality
-#   zardasht-155-xhttp
+xs use 42
+# xs: "42" matches more than one outbound:
+#   harbor-42-reality
+#   harbor-42-xhttp
 # use a longer name
 ```
+
+`rm` cannot be undone, so it wants the full name and answers a part of one with
+the command that spells it out.
 
 ## What `xs use` does
 
@@ -144,47 +158,59 @@ xs use 155
 5. Replaces `config.json` atomically and runs `systemctl --user restart xray`.
 
 Without `--check`, that is the whole switch: `xs` returns as soon as
-`systemctl restart` succeeds, typically in well under a second. `--check` adds
-two post-restart checks:
+`systemctl restart` succeeds. `--check` adds two checks after the restart:
 
-6. Waits up to `--settle` (default `5s`) for the service to stay active.
-7. Fetches `--verify-url` through the service's loopback HTTP or SOCKS inbound.
-   A config that starts but does not carry traffic is rolled back too.
+6. Watches the service for `--settle`. A crash counts even when systemd has
+   already started the service again.
+7. Fetches `--verify-url` through the first HTTP or SOCKS inbound that listens on
+   loopback, with one retry. When there is no such inbound, xs says that traffic
+   was not checked.
 
-If a step fails, the previous `config.json` and `config.json.prev` are
-restored, the service is restarted again, and the error includes the last
-journal lines. The traffic check is only as good as the URL: a routing rule
-that sends `--verify-url` to `direct` (or a server that blocks that
-destination) will make a healthy config look broken, and a blocked verify URL
+If a step fails, or you press Ctrl-C during the checks, the previous
+`config.json` and `config.json.prev` are restored and the service is restarted
+again. The traffic check is only as good as the URL: a routing rule that sends
+`--verify-url` to `direct` makes a dead server look healthy, and a blocked URL
 rolls a good config back. Pick a URL that goes through the proxy.
 
-When the generated config is identical to the current one and the service is
-active, nothing is touched and the service is not restarted. That makes
-`xs use --fastest` safe to run from a timer.
+When the service already runs the generated config, nothing is touched and the
+service is not restarted; `--check` then only checks the traffic. A service that
+is older than `config.json` does not count as running it, so repeating a switch
+that was killed halfway completes it.
 
 ## Probing
 
-Each outbound is tested with its own temporary xray process: a config with one
-SOCKS inbound on a free loopback port and only that outbound. `xs` waits for the
-port, fetches the probe URL through it, records the time of the request, and
-stops the process. The running service is not involved and keeps working. The
-whole path is exercised (TLS/REALITY handshake, the server, the destination),
-not just a TCP connection to the server port.
+Each outbound is tested with its own temporary xray process, which runs only that
+outbound and whatever it dials through. `xs` talks to it over a socket in a
+private temporary directory and hands it the config on standard input, so
+nothing listens on a port and no credentials are written to disk. The running
+service is not involved and keeps working. The whole path is exercised
+(TLS/REALITY handshake, the server, the destination), not just a TCP connection
+to the server port.
 
 ```
 $ xs probe
-probing 3 outbound(s) ...
+probing 3 outbounds ...
    NAME        STATUS  LATENCY  DETAIL
 *  nl-reality  ok      212ms
-   de-ws-cdn   ok      348ms
-   fi-grpc     fail    -        timeout
+   de-ws-cdn   ok      348ms    1 of 2 requests failed
+   fi-grpc     fail    -        dial tcp 192.0.2.7:443: connect: connection refused
 ```
 
-The latency is a cold request, including the handshake. `--attempts` (default
-2) retries a failed request and keeps the best time; a partial failure is shown
-as `212ms (1/2)`. On a terminal a single status line updates as outbounds
-finish; the sorted table is the only place results are printed. When stderr is
-not a terminal, or with `--json`, no progress is shown.
+The latency is a cold request, including the handshake. Each outbound gets
+`--attempts` requests (default 2) and the best time counts. When all of them
+fail, DETAIL shows the reason from xray's log if there is one. On a terminal a
+single status line updates as outbounds finish; the sorted table is the only
+place results are printed. Ctrl-C prints the outbounds that were finished.
+
+### Choosing the fastest
+
+`xs use --fastest` stays with the active outbound unless another one is clearly
+better: at least 20% and 20 ms lower latency, or with `--stability` a 25% higher
+sustained rate. An outbound that is unreachable or degraded always loses to one
+that is not. Two runs against the same server differ by more than a few
+milliseconds, and every switch drops the open connections, so without this rule
+a timer would keep restarting the service for nothing. To pick an outbound
+regardless of the active one, use `xs probe` and `xs use <name>`.
 
 ### Stability
 
@@ -194,12 +220,12 @@ servers answer quickly and then collapse after a few hundred kilobytes. Add
 
 ```
 $ xs probe --stability
-probing 3 outbound(s) ...
+probing 3 outbounds ...
 stability: down+up, 2 MiB per direction, 5 samples, parallel 1
-   NAME        STATUS  LATENCY  DOWN       UP         JITTER  VERDICT    DETAIL
- * nl-reality  ok      212ms    14.2 MB/s  9.8 MB/s   4ms     stable     -
-   de-ws-cdn   ok      348ms    120 KB/s   90 KB/s    180ms   throttled  down 1.9 MB/s -> 120 KB/s
-   fi-grpc     fail    -        -          -          -       unreachable timeout
+   NAME        STATUS  LATENCY  DOWN       UP        JITTER  VERDICT      DETAIL
+*  nl-reality  ok      212ms    14.2 MB/s  9.8 MB/s  4ms     stable
+   de-ws-cdn   ok      348ms    120 KB/s   90 KB/s   180ms   throttled    down 1.9 MB/s -> 120 KB/s
+   fi-grpc     fail    -        -          -         -       unreachable  timeout
 ```
 
 The test uses the same temporary xray instance as the latency check. The
@@ -216,9 +242,12 @@ request body into its buffers long before the bytes reach the server, so write
 progress cannot measure the tunnel. The UP column is therefore an average that
 includes the connection setup and is limited by your own uplink. After the
 transfers, five small requests show whether it still answers reliably; their
-latency spread and any failures are shown in the JITTER column. A transfer
-that resets or stalls marks the outbound as broken, but it does not make the
-outbound unreachable.
+latency spread is shown in the JITTER column and lost requests in DETAIL.
+
+VERDICT is `stable`, `throttled`, `lossy` (a small request failed after the
+load), `broken` (a transfer failed) or `unreachable`. Only an outbound that
+passed the stability test is called stable; without the test the JSON `state`
+is `reachable`.
 
 The bulk transfer goes to Cloudflare's speed-test endpoints by default:
 `https://speed.cloudflare.com/__down?bytes=...` for downloads and
@@ -238,8 +267,7 @@ redirects are not followed for the bulk transfer.
 | `--jitter-url` | `--url` | URL for the latency samples |
 | `--stability-url` | Cloudflare | download URL |
 | `--stability-upload-url` | Cloudflare | upload URL |
-| `--baseline` | off | also measure the endpoints directly, without a proxy |
-| `--json` | off | print `probe` results as JSON |
+| `--baseline` | off | `probe` only: also measure the endpoints directly, without a proxy |
 
 `--baseline` adds a `baseline (direct): down ..., up ...` line. If the baseline
 is as slow as the outbounds, your own link is the limit and the server numbers
@@ -248,12 +276,12 @@ without the proxy.
 
 `--json` writes one object with a `baseline` (when requested) and an
 `outbounds` array; each entry has `name`, `ok`, `state`, `latency_ms`,
-`attempts`, `failures`, and optional `down`, `up` and `jitter` objects. Progress
-stays on stderr, so the JSON on stdout can be piped.
+`attempts`, `failures`, and optional `down`, `up`, `jitter` and `error`. No
+progress is shown with it.
 
 `xs use --fastest --stability` ranks the outbounds by their slowest sustained
 rate and only falls back to a throttled or lossy outbound when nothing better
-is reachable. Without `--stability`, `--fastest` still uses latency.
+is reachable.
 
 A stability run is sequential (`--parallel 1`) unless you pass `--parallel`
 yourself. Parallel bulk transfers share your own uplink, so the rates would
@@ -274,12 +302,18 @@ repeated runs, so use your own endpoint when you check often.
 | `security` | `none`, `tls`, `reality`. |
 | `encryption`, `flow` | Copied to the user entry. `encryption` defaults to `none`. |
 | `sni`, `peer`, `host` | TLS/REALITY server name: `sni`, then `peer`, then `host`, then the address when it is a domain. |
-| `fp`, `alpn`, `allowInsecure` | TLS fingerprint, ALPN list, certificate verification. `fp` defaults to `chrome` for REALITY. |
+| `fp`, `alpn` | TLS fingerprint and ALPN list. `fp` defaults to `chrome` for REALITY. |
+| `pcs`, `vcn`, `ech` | Pinned certificate hash, certificate name to verify, ECH config. |
+| `allowInsecure` | Copied, but current xray versions refuse it; ask the provider for a link with `pcs`. |
 | `pbk`, `sid`, `spx`, `pqv` | REALITY public key (required), short id, spider X, ML-DSA-65 verification key. |
 | `path`, `host` | WebSocket, HTTPUpgrade, XHTTP and TCP-HTTP-header settings. |
 | `headerType=http` | TCP with an HTTP header. |
 | `serviceName`, `mode`, `authority` | gRPC settings. |
 | `mode`, `extra` | XHTTP mode and the `extra` JSON object. |
+| `fm` | The `finalmask` JSON object. |
+
+xs names the parameters it does not know, because xray would ignore them
+silently and the outbound may not work without them.
 
 Parsing is tolerant of what link generators produce: IPv6 hosts, upper-case
 scheme and parameter names, unescaped `?` in paths, a stray `/` before the query,
@@ -290,8 +324,11 @@ reduced to letters, digits, `.`, `_` and `-`; when nothing usable remains it is
 ## Troubleshooting
 
 - **`probe` says timeout, but the outbound works in the browser.** Try
-  `--timeout 10s --attempts 3`. The service's routing and DNS may also differ
-  from the temporary probe instance.
+  `--timeout 10s --attempts 3`. The service's DNS settings and routing are not
+  part of the probe, which may make a difference.
+- **`probe` says `connection closed`.** The server accepted the connection and
+  hung up without xray logging a reason. Wrong credentials, a wrong REALITY key
+  and a server that cannot reach the destination all look like this.
 - **A stability row shows `HTTP 403`.** The default Cloudflare download
   endpoint refuses huge `bytes` parameters; `xs` chunks at 8 MiB and should not
   hit it. A custom `--stability-url`, a blocked outbound IP or rate limiting can
@@ -301,11 +338,11 @@ reduced to letters, digits, `.`, `_` and `-`; when nothing usable remains it is
   `--stability-mode down` if you only care about download. Changing between
   mobile networks and comparing the same outbounds is often more informative
   than one run.
-- **`use --check` rolls back even though the server is up.** The verify URL was
-  blocked or routed `direct`. Pick `--verify-url`, or drop `--check` to skip
-  the post-restart checks. The error includes the last journal lines.
-- **`xs doctor`** checks the directory, base, outbounds, binary, service and
-  generated config in one pass.
+- **`use --check` rolls back even though the server is up.** The server may not
+  reach the verify URL. Pick another `--verify-url`, or drop `--check` to skip
+  the checks.
+- **Switching has no effect.** `xs doctor` tells whether the service reads the
+  `config.json` that xs writes, and whether it was restarted since.
 
 ## Notes
 
@@ -314,8 +351,8 @@ reduced to letters, digits, `.`, `_` and `-`; when nothing usable remains it is
   `XRAY_LOCATION_ASSET` for the geo files, export it for `xs` too, or place the
   files where xray looks by default (next to the binary).
 - Files are written with mode `0600`, since they contain server credentials.
-- `use` and `back` lock the config directory, so concurrent runs serialize
-  instead of racing.
+- Every command that changes files locks the config directory, so concurrent runs
+  wait for each other instead of racing.
 
 ## Development
 
@@ -336,7 +373,7 @@ internal/cli        command line and command implementations
 internal/outbound   Xray outbound model, naming and config assembly
 internal/store      on-disk config layout and active-outbound detection
 internal/link       vless:// share-link parser
-internal/probe      temporary-instance reachability, throughput and jitter probing
+internal/probe      temporary xray instances; reachability, throughput and jitter
 internal/xray       xray binary and systemd user unit
 internal/switcher   config installation, restart and rollback
 internal/jsonx      JSON-with-comments helpers

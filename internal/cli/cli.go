@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"time"
+	"strings"
 
 	"xs/internal/store"
 	"xs/internal/switcher"
@@ -18,55 +18,54 @@ import (
 // version is set at build time with -ldflags "-X xs/internal/cli.version=v1.2.3".
 var version = "dev"
 
+// Exit codes.
+const (
+	exitOK          = 0
+	exitFailure     = 1
+	exitUsage       = 2
+	exitInterrupted = 130
+)
+
 // app holds what commands operate on.
 type app struct {
-	store     store.Store
-	ctl       switcher.Controller
-	binPath   func() (string, error) // xray binary used for probing
-	out       io.Writer
-	errOut    io.Writer
-	verifyURL string
+	store   store.Store
+	ctl     switcher.Controller
+	binPath func() (string, error) // xray binary used for probing
+	in      io.Reader
+	out     io.Writer
+	errOut  io.Writer
 }
 
 // Main runs xs with args (without the program name) and returns the process
-// exit code.
-func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+// exit code. Cancelling ctx interrupts the command.
+func Main(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	global := flag.NewFlagSet("xs", flag.ContinueOnError)
 	global.SetOutput(io.Discard)
 	dir := global.String("dir", os.Getenv("XS_DIR"), "")
 	bin := global.String("xray-bin", os.Getenv("XS_XRAY_BIN"), "")
 	service := global.String("service", envOr("XS_SERVICE", "xray"), "")
-	settle := global.Duration("settle", 5*time.Second, "")
-	verifyURL := global.String("verify-url", defaultProbeURL, "")
 	showVersion := global.Bool("version", false, "")
 	if err := global.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, usageText)
-			return 0
+			return exitOK
 		}
 		fmt.Fprintf(stderr, "xs: %v\n\n%s", err, usageText)
-		return 2
+		return exitUsage
 	}
 	rest := global.Args()
-	if *showVersion || (len(rest) > 0 && rest[0] == "version") {
+	switch {
+	case *showVersion || (len(rest) > 0 && rest[0] == "version"):
 		fmt.Fprintln(stdout, "xs", version)
-		return 0
-	}
-	if len(rest) == 0 {
+		return exitOK
+	case len(rest) == 0:
 		fmt.Fprint(stderr, usageText)
-		return 2
-	}
-	if *settle <= 0 {
-		fmt.Fprintf(stderr, "xs: --settle must be positive\n")
-		return 2
-	}
-	if *verifyURL != "" && !isHTTPURL(*verifyURL) {
-		fmt.Fprintf(stderr, "xs: invalid --verify-url %q (expected an http:// or https:// URL)\n", *verifyURL)
-		return 2
-	}
-	if rest[0] == "help" {
+		return exitUsage
+	case rest[0] == "help" && len(rest) == 1:
 		fmt.Fprint(stdout, usageText)
-		return 0
+		return exitOK
+	case rest[0] == "help":
+		rest = []string{rest[1], "-h"}
 	}
 
 	root := *dir
@@ -74,59 +73,72 @@ func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		def, err := defaultDir()
 		if err != nil {
 			fmt.Fprintf(stderr, "xs: %v\n", err)
-			return 1
+			return exitFailure
 		}
 		root = def
 	}
 	xr := xray.New(*service, expandHome(*bin))
-	xr.SetSettle(*settle)
 	a := &app{
-		store:     store.Store{Dir: expandHome(root)},
-		ctl:       xr,
-		binPath:   xr.Bin,
-		out:       stdout,
-		errOut:    stderr,
-		verifyURL: *verifyURL,
+		store:   store.Store{Dir: expandHome(root)},
+		ctl:     xr,
+		binPath: xr.Bin,
+		in:      stdin,
+		out:     stdout,
+		errOut:  stderr,
 	}
+	return a.exitCode(a.Run(ctx, rest[0], rest[1:]))
+}
 
-	err := a.Run(ctx, rest[0], rest[1:])
+// exitCode reports err to the user and returns the exit code for it.
+func (a *app) exitCode(err error) int {
 	var usageErr usageError
 	switch {
-	case err == nil, errors.Is(err, errDone):
-		return 0
+	case err == nil, errors.Is(err, errHelpShown):
+		return exitOK
 	case errors.As(err, &usageErr):
-		fmt.Fprintf(stderr, "xs: %v\nRun 'xs help' for usage.\n", err)
-		return 2
+		fmt.Fprintf(a.errOut, "xs: %v\n", err)
+		if synopsis, ok := synopses[usageErr.command]; ok {
+			fmt.Fprintf(a.errOut, "usage: xs %s\n", synopsis)
+		} else {
+			fmt.Fprintln(a.errOut, "run 'xs help' for the list of commands")
+		}
+		return exitUsage
+	case errors.Is(err, context.Canceled):
+		fmt.Fprintf(a.errOut, "xs: %s\n", strings.Replace(err.Error(), context.Canceled.Error(), "interrupted", 1))
+		return exitInterrupted
 	default:
-		fmt.Fprintf(stderr, "xs: %v\n", err)
-		return 1
+		fmt.Fprintf(a.errOut, "xs: %v\n", err)
+		return exitFailure
 	}
 }
 
 // Run executes one command.
 func (a *app) Run(ctx context.Context, command string, args []string) error {
+	var run func(context.Context, []string) error
 	switch command {
 	case "add":
-		return a.cmdAdd(args)
+		run = a.cmdAdd
 	case "import":
-		return a.cmdImport(args)
+		run = a.cmdImport
 	case "ls", "list":
-		return a.cmdList(args)
+		command, run = "ls", a.cmdList
 	case "use":
-		return a.cmdUse(ctx, args)
+		run = a.cmdUse
 	case "back":
-		return a.cmdBack(args)
+		run = a.cmdBack
 	case "probe":
-		return a.cmdProbe(ctx, args)
+		run = a.cmdProbe
 	case "doctor":
-		return a.cmdDoctor(args)
+		run = a.cmdDoctor
 	case "rm", "remove":
-		return a.cmdRemove(args)
+		command, run = "rm", a.cmdRemove
 	default:
 		return usagef("unknown command %q", command)
 	}
-}
-
-func (a *app) newSwitcher(check bool) switcher.Switcher {
-	return switcher.Switcher{Store: a.store, Ctl: a.ctl, Check: check, Verify: a.verifyService}
+	err := run(ctx, args)
+	var usageErr usageError
+	if errors.As(err, &usageErr) {
+		return usageError{msg: usageErr.msg, command: command}
+	}
+	return err
 }

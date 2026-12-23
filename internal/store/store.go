@@ -2,6 +2,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"xs/internal/jsonx"
 	"xs/internal/outbound"
@@ -35,10 +37,10 @@ func (s Store) PrevPath() string   { return filepath.Join(s.Dir, "config.json.pr
 func (s Store) outboundsDir() string { return filepath.Join(s.Dir, "outbounds") }
 
 // Lock takes an exclusive lock on the config directory so two xs processes
-// cannot rewrite config.json and config.json.prev at the same time. The
-// returned function releases the lock. The directory itself carries the lock,
-// so no extra file is left in the config directory.
-func (s Store) Lock() (func(), error) {
+// cannot change it at the same time, and waits for the other one until ctx is
+// cancelled. The returned function releases the lock. The directory itself
+// carries the lock, so no extra file is left in it.
+func (s Store) Lock(ctx context.Context) (func(), error) {
 	if err := s.ensureDir(); err != nil {
 		return nil, err
 	}
@@ -46,14 +48,22 @@ func (s Store) Lock() (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		f.Close()
-		return nil, err
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { f.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			f.Close()
+			return nil, fmt.Errorf("cannot lock %s: %w", s.Dir, err)
+		}
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, fmt.Errorf("waiting for another xs to finish: %w", ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-	}, nil
 }
 
 func (s Store) outboundPath(name string) string {
@@ -127,20 +137,8 @@ func ambiguousName(query string, names []string) error {
 		query, strings.Join(names, "\n  "))
 }
 
-// Load reads the traffic-carrying outbound of a stored profile.
-func (s Store) Load(name string) (map[string]any, error) {
-	p, err := s.LoadProfile(name)
-	if err != nil {
-		return nil, err
-	}
-	if p.Primary() == nil {
-		return nil, fmt.Errorf("outbound %q is empty", name)
-	}
-	return p.Primary(), nil
-}
-
-// LoadProfile reads a stored profile, including any support outbounds.
-func (s Store) LoadProfile(name string) (outbound.Profile, error) {
+// Load reads a stored profile.
+func (s Store) Load(name string) (outbound.Profile, error) {
 	if !outbound.ValidName(name) {
 		return outbound.Profile{}, fmt.Errorf("invalid outbound name %q", name)
 	}
@@ -151,25 +149,19 @@ func (s Store) LoadProfile(name string) (outbound.Profile, error) {
 	if err != nil {
 		return outbound.Profile{}, err
 	}
-	p, ok := outbound.ProfileFromDoc(doc)
-	if !ok {
-		return outbound.Profile{}, fmt.Errorf("outbound %q has no valid outbounds", name)
+	if outbound.IsConfig(doc) {
+		return outbound.Profile{}, fmt.Errorf("outbound %q is a complete Xray config; add it with: xs add", name)
 	}
-	if err := p.Validate(); err != nil {
+	p, err := outbound.ReadProfile(doc)
+	if err != nil {
 		return outbound.Profile{}, fmt.Errorf("outbound %q: %w", name, err)
 	}
 	return p, nil
 }
 
-// Save stores a single outbound under name, tagged with outbound.Tag.
-func (s Store) Save(name string, ob map[string]any, overwrite bool) error {
-	return s.SaveProfile(name, outbound.Profile{Outbounds: []map[string]any{ob}}, overwrite)
-}
-
-// SaveProfile stores one profile. A single outbound keeps the legacy bare
-// object format; a chain is stored as {"chain": [...]}. The first outbound is
-// tagged proxy, and support outbounds keep their tags.
-func (s Store) SaveProfile(name string, p outbound.Profile, overwrite bool) error {
+// Save stores a profile under name. An existing one is only replaced when
+// overwrite is set; the caller holds the lock.
+func (s Store) Save(name string, p outbound.Profile, overwrite bool) error {
 	if !outbound.ValidName(name) {
 		return fmt.Errorf("invalid outbound name %q (use letters, digits, '.', '_' and '-')", name)
 	}
@@ -184,25 +176,14 @@ func (s Store) SaveProfile(name string, p outbound.Profile, overwrite bool) erro
 			return err
 		}
 	}
-	var doc any
-	if len(p.Outbounds) == 1 {
-		doc = outbound.WithTag(p.Outbounds[0])
-	} else {
-		chain := make([]any, 0, len(p.Outbounds))
-		chain = append(chain, outbound.WithTag(p.Outbounds[0]))
-		for _, ob := range p.Outbounds[1:] {
-			chain = append(chain, ob)
-		}
-		doc = map[string]any{"chain": chain}
-	}
-	data, err := jsonx.Encode(doc)
+	data, err := jsonx.Encode(p.Doc())
 	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(s.outboundsDir(), 0o700); err != nil {
 		return err
 	}
-	return writeFileAtomic(path, data, 0o600)
+	return writeFileAtomic(path, data)
 }
 
 // Remove deletes a stored outbound.
@@ -235,7 +216,7 @@ func (s Store) SaveBase(base map[string]any) error {
 	if err := s.ensureDir(); err != nil {
 		return err
 	}
-	return writeFileAtomic(s.BasePath(), data, 0o600)
+	return writeFileAtomic(s.BasePath(), data)
 }
 
 // ReadConfig returns config.json, or nil when it does not exist.
@@ -244,20 +225,11 @@ func (s Store) ReadConfig() ([]byte, error) { return readOptional(s.ConfigPath()
 // ReadPrev returns config.json.prev, or nil when it does not exist.
 func (s Store) ReadPrev() ([]byte, error) { return readOptional(s.PrevPath()) }
 
-// WriteConfig replaces config.json atomically.
-func (s Store) WriteConfig(data []byte) error { return s.writeAtomic(s.ConfigPath(), data) }
+// WriteConfig replaces config.json, or removes it when data is nil.
+func (s Store) WriteConfig(data []byte) error { return s.writeOptional(s.ConfigPath(), data) }
 
-// WritePrev replaces config.json.prev atomically.
-func (s Store) WritePrev(data []byte) error { return s.writeAtomic(s.PrevPath(), data) }
-
-// ClearPrev removes config.json.prev, ignoring a missing file.
-func (s Store) ClearPrev() error {
-	err := os.Remove(s.PrevPath())
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return nil
-}
+// WritePrev replaces config.json.prev, or removes it when data is nil.
+func (s Store) WritePrev(data []byte) error { return s.writeOptional(s.PrevPath(), data) }
 
 // Stage writes data to a temporary file in the config directory and returns
 // its path. The caller must remove it when done.
@@ -265,14 +237,20 @@ func (s Store) Stage(data []byte) (string, error) {
 	if err := s.ensureDir(); err != nil {
 		return "", err
 	}
-	return writeTemp(s.Dir, ".xs-*.json", data, 0o600)
+	return writeTemp(s.Dir, ".xs-*.json", data)
 }
 
-func (s Store) writeAtomic(path string, data []byte) error {
+func (s Store) writeOptional(path string, data []byte) error {
+	if data == nil {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
 	if err := s.ensureDir(); err != nil {
 		return err
 	}
-	return writeFileAtomic(path, data, 0o600)
+	return writeFileAtomic(path, data)
 }
 
 func (s Store) ensureDir() error {
@@ -281,24 +259,45 @@ func (s Store) ensureDir() error {
 
 // Active returns the name of the stored outbound that config.json currently
 // uses, or "" when there is no config.json or it matches no stored outbound.
-// Nothing besides the files themselves is consulted.
+// Only the outbounds are compared: an edited base.json does not change which
+// server is in use. When a profile is the beginning of a chain that matches
+// too, the chain is the one in use.
 func (s Store) Active() string {
 	cfg, err := jsonx.ReadObject(s.ConfigPath())
 	if err != nil {
 		return ""
 	}
-	base, err := s.LoadBase()
-	if err != nil {
-		return ""
-	}
-	current := jsonx.Canonical(cfg)
+	current := outbound.Outbounds(cfg)
 	names, _ := s.List()
+	active, longest := "", 0
 	for _, name := range names {
-		if p, err := s.LoadProfile(name); err == nil && jsonx.Canonical(outbound.MergeProfile(base, p)) == current {
-			return name
+		p, err := s.Load(name)
+		if err != nil {
+			continue
+		}
+		list := p.Tagged()
+		if len(list) > longest && len(list) <= len(current) &&
+			jsonx.Canonical(list) == jsonx.Canonical(current[:len(list)]) {
+			active, longest = name, len(list)
 		}
 	}
-	return ""
+	return active
+}
+
+// Generate returns the config.json for a stored outbound.
+func (s Store) Generate(name string) ([]byte, error) {
+	p, err := s.Load(name)
+	if err != nil {
+		return nil, err
+	}
+	base, err := s.LoadBase()
+	if err != nil {
+		return nil, err
+	}
+	if _, missing := p.WithDialers(outbound.Outbounds(base)); len(missing) > 0 {
+		return nil, fmt.Errorf("outbound %q dials through %q, which neither it nor base.json defines", name, missing[0])
+	}
+	return jsonx.Encode(outbound.Merge(base, p))
 }
 
 // readOptional returns the file's content, or nil when it does not exist.
@@ -310,9 +309,10 @@ func readOptional(path string) ([]byte, error) {
 	return data, err
 }
 
-// writeTemp writes data to a temporary file in dir and returns its path. The
-// file is left in place for the caller to rename or remove.
-func writeTemp(dir, pattern string, data []byte, perm os.FileMode) (string, error) {
+// writeTemp writes data to a temporary file in dir, readable by the owner only,
+// and returns its path. The file is left in place for the caller to rename or
+// remove.
+func writeTemp(dir, pattern string, data []byte) (string, error) {
 	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return "", err
@@ -324,9 +324,6 @@ func writeTemp(dir, pattern string, data []byte, perm os.FileMode) (string, erro
 		return "", err
 	}
 	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Chmod(perm); err != nil {
 		return fail(err)
 	}
 	if err := tmp.Sync(); err != nil {
@@ -341,8 +338,8 @@ func writeTemp(dir, pattern string, data []byte, perm os.FileMode) (string, erro
 
 // writeFileAtomic writes data to a temporary file next to path and renames it
 // into place, so readers never see a partial file.
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp, err := writeTemp(filepath.Dir(path), ".xs-*.tmp", data, perm)
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := writeTemp(filepath.Dir(path), ".xs-*.tmp", data)
 	if err != nil {
 		return err
 	}

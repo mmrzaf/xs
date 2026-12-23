@@ -1,6 +1,7 @@
 package outbound
 
 import (
+	"cmp"
 	"net"
 
 	"xs/internal/jsonx"
@@ -35,12 +36,26 @@ func Describe(ob map[string]any) Info {
 		info.Server = addr
 	}
 
-	info.Transport = jsonx.Str(jsonx.At(ob, "streamSettings", "network"))
-	if info.Transport == "" {
-		info.Transport = "tcp"
-	}
+	info.Transport = transport(ob)
 	if sec := jsonx.Str(jsonx.At(ob, "streamSettings", "security")); sec != "" && sec != "none" {
 		info.Transport += "+" + sec
 	}
 	return info
+}
+
+// transport names the outbound's transport. Xray calls plain TCP both "tcp" and
+// "raw", and reads "method" as another name of "network".
+func transport(ob map[string]any) string {
+	name := cmp.Or(
+		jsonx.Str(jsonx.At(ob, "streamSettings", "network")),
+		jsonx.Str(jsonx.At(ob, "streamSettings", "method")),
+	)
+	switch {
+	case name == "raw":
+		return "tcp"
+	case name == "" && ob["protocol"] == "wireguard":
+		return "udp"
+	default:
+		return cmp.Or(name, "tcp")
+	}
 }

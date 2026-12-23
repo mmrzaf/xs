@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -14,28 +15,47 @@ import (
 	"xs/internal/outbound"
 )
 
-// Parse converts a share link into an Xray outbound. The second return value
-// is a file-name-safe label taken from the link's fragment (or from the server
-// address when the link has no fragment).
-func Parse(raw string) (map[string]any, string, error) {
+// Link is a parsed share link.
+type Link struct {
+	Outbound map[string]any
+	// Name is a file-name-safe label taken from the link's fragment, or from
+	// the server address when the link has no fragment.
+	Name string
+	// Unknown lists the parameters that have no meaning to this parser. The
+	// outbound was built without them, so it may not work.
+	Unknown []string
+}
+
+// knownParams are the lower-cased parameters that are either translated or
+// known to have no effect on the outbound.
+var knownParams = map[string]bool{
+	"type": true, "security": true, "encryption": true, "flow": true,
+	"sni": true, "peer": true, "host": true, "path": true,
+	"fp": true, "alpn": true, "allowinsecure": true, "insecure": true,
+	"ech": true, "pcs": true, "vcn": true, "fm": true,
+	"pbk": true, "sid": true, "spx": true, "pqv": true,
+	"headertype": true, "servicename": true, "authority": true,
+	"mode": true, "extra": true,
+}
+
+// Is reports whether text looks like a share link rather than a file name.
+func Is(text string) bool { return strings.Contains(text, "://") }
+
+// Parse converts a share link into an Xray outbound.
+func Parse(raw string) (Link, error) {
 	raw = strings.TrimSpace(raw)
-	scheme, _, ok := strings.Cut(raw, "://")
-	if !ok {
-		return nil, "", errors.New("not a share link (expected scheme://...)")
+	scheme, _, _ := strings.Cut(raw, "://")
+	if !strings.EqualFold(scheme, "vless") {
+		return Link{}, fmt.Errorf("unsupported link scheme %q (supported: vless)", scheme)
 	}
-	switch strings.ToLower(scheme) {
-	case "vless":
-		return parseVLESS(raw)
-	default:
-		return nil, "", fmt.Errorf("unsupported link scheme %q (supported: vless)", scheme)
-	}
+	return parseVLESS(raw)
 }
 
 // parseVLESS handles vless://<id>@<host>:<port>?<params>#<name>.
 //
 // The link is split by hand instead of with url.Parse: share links in the wild
 // carry unescaped characters in the fragment and query that url.Parse rejects.
-func parseVLESS(raw string) (map[string]any, string, error) {
+func parseVLESS(raw string) (Link, error) {
 	body := raw[len("vless://"):]
 	body, fragment, _ := strings.Cut(body, "#")
 	authority, query, _ := strings.Cut(body, "?")
@@ -43,23 +63,23 @@ func parseVLESS(raw string) (map[string]any, string, error) {
 
 	sep := strings.LastIndex(authority, "@")
 	if sep < 0 {
-		return nil, "", errors.New("vless link: missing user id")
+		return Link{}, errors.New("vless link: missing user id")
 	}
 	id := unescapePath(authority[:sep])
 	if id == "" {
-		return nil, "", errors.New("vless link: empty user id")
+		return Link{}, errors.New("vless link: empty user id")
 	}
 	hostPort := authority[sep+1:]
 	host, portText, err := net.SplitHostPort(hostPort)
 	if err != nil {
-		return nil, "", fmt.Errorf("vless link: invalid server address %q: %v", hostPort, err)
+		return Link{}, fmt.Errorf("vless link: invalid server address %q: %v", hostPort, err)
 	}
 	port, err := strconv.Atoi(portText)
 	if err != nil || port < 1 || port > 65535 {
-		return nil, "", fmt.Errorf("vless link: invalid port %q", portText)
+		return Link{}, fmt.Errorf("vless link: invalid port %q", portText)
 	}
 	if host == "" {
-		return nil, "", errors.New("vless link: empty server host")
+		return Link{}, errors.New("vless link: empty server host")
 	}
 
 	params := parseQuery(query)
@@ -72,7 +92,7 @@ func parseVLESS(raw string) (map[string]any, string, error) {
 	}
 	stream, err := streamFromParams(params, host)
 	if err != nil {
-		return nil, "", err
+		return Link{}, err
 	}
 
 	ob := map[string]any{
@@ -92,7 +112,14 @@ func parseVLESS(raw string) (map[string]any, string, error) {
 	if name == "" {
 		name = outbound.SanitizeName(fmt.Sprintf("%s-%d", host, port))
 	}
-	return ob, name, nil
+	var unknown []string
+	for key := range params {
+		if !knownParams[key] {
+			unknown = append(unknown, key)
+		}
+	}
+	slices.Sort(unknown)
+	return Link{Outbound: ob, Name: name, Unknown: unknown}, nil
 }
 
 // streamFromParams builds the streamSettings object from link parameters.
@@ -120,7 +147,7 @@ func streamFromParams(p map[string]string, address string) (map[string]any, erro
 		stream["network"] = "ws"
 		ws := map[string]any{"path": cmp.Or(p["path"], "/")}
 		if host := p["host"]; host != "" {
-			ws["headers"] = map[string]any{"Host": host}
+			ws["host"] = host
 		}
 		stream["wsSettings"] = ws
 	case "grpc":
@@ -149,16 +176,16 @@ func streamFromParams(p map[string]string, address string) (map[string]any, erro
 		if host := p["host"]; host != "" {
 			xh["host"] = host
 		}
-		if extra := p["extra"]; extra != "" {
-			var obj map[string]any
-			if err := jsonx.Decode([]byte(extra), &obj); err != nil || obj == nil {
-				return nil, errors.New("vless link: the extra parameter is not a valid JSON object")
-			}
-			xh["extra"] = obj
+		if err := setObject(xh, "extra", p, "extra"); err != nil {
+			return nil, err
 		}
 		stream["xhttpSettings"] = xh
 	default:
 		return nil, fmt.Errorf("vless link: unsupported transport %q (supported: tcp, ws, grpc, httpupgrade, xhttp)", network)
+	}
+
+	if err := setObject(stream, "finalmask", p, "fm"); err != nil {
+		return nil, err
 	}
 
 	security := strings.ToLower(p["security"])
@@ -178,6 +205,15 @@ func streamFromParams(p map[string]string, address string) (map[string]any, erro
 		}
 		if truthy(p["allowinsecure"]) || truthy(p["insecure"]) {
 			tls["allowInsecure"] = true
+		}
+		for param, key := range map[string]string{
+			"ech": "echConfigList",
+			"pcs": "pinnedPeerCertSha256",
+			"vcn": "verifyPeerCertByName",
+		} {
+			if value := p[param]; value != "" {
+				tls[key] = value
+			}
 		}
 		stream["tlsSettings"] = tls
 	case "reality":
@@ -205,6 +241,19 @@ func streamFromParams(p map[string]string, address string) (map[string]any, erro
 		return nil, fmt.Errorf("vless link: unsupported security %q (supported: none, tls, reality)", security)
 	}
 	return stream, nil
+}
+
+// setObject copies a parameter holding a JSON object, when present, to key.
+func setObject(target map[string]any, key string, p map[string]string, param string) error {
+	if p[param] == "" {
+		return nil
+	}
+	var obj map[string]any
+	if err := jsonx.Decode([]byte(p[param]), &obj); err != nil || obj == nil {
+		return fmt.Errorf("vless link: the %s parameter is not a valid JSON object", param)
+	}
+	target[key] = obj
+	return nil
 }
 
 // serverName picks the TLS/REALITY server name: an explicit sni (or peer), then

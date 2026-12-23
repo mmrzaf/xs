@@ -1,9 +1,10 @@
 package cli
 
 import (
+	"context"
 	"errors"
-	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -12,93 +13,116 @@ import (
 	"xs/internal/store"
 )
 
-func (a *app) cmdImport(args []string) error {
-	flags := flag.NewFlagSet("import", flag.ContinueOnError)
+func (a *app) cmdImport(ctx context.Context, args []string) error {
+	flags := newFlags("import")
 	force := flags.Bool("force", false, "replace outbounds that already exist")
-	files, err := a.parse("import [--force] <config.json>...", flags, args)
+	files, err := a.parse(flags, args)
 	if err != nil {
 		return err
 	}
 	if len(files) == 0 {
-		return usagef("import: expected at least one config file")
+		return usagef("expected at least one config file")
 	}
-	files = a.generatedLast(files)
-
-	// Outbounds already stored, so identical ones are not imported twice.
-	known := map[string]string{}
-	existing, err := a.store.List()
+	unlock, err := a.store.Lock(ctx)
 	if err != nil {
 		return err
 	}
-	for _, name := range existing {
-		if p, err := a.store.LoadProfile(name); err == nil {
-			known[outbound.ProfileKey(p)] = name
+	defer unlock()
+
+	im := importer{app: a, force: *force, active: a.store.Active(), known: map[string]string{}}
+	names, err := a.store.List()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if p, err := a.store.Load(name); err == nil {
+			im.known[p.Key()] = name
 		}
 	}
-	haveBase := false
 	if _, err := os.Stat(a.store.BasePath()); err == nil {
-		haveBase = true
+		im.haveBase = true
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 
-	imported, failed := 0, 0
-	for _, file := range files {
-		label := filepath.Base(file)
-		doc, err := jsonx.ReadObject(expandHome(file))
-		if err != nil {
-			fmt.Fprintf(a.out, "%s: failed: %v\n", label, err)
+	failed := 0
+	for _, file := range a.generatedLast(files) {
+		if err := im.add(ctx, file); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			fmt.Fprintf(a.errOut, "%s: %v\n", filepath.Base(file), err)
 			failed++
-			continue
 		}
-		ob, idx, ok := outbound.Extract(doc)
-		if !ok {
-			fmt.Fprintf(a.out, "%s: no proxy outbound, skipped\n", label)
-			continue
-		}
-
-		if !haveBase && idx >= 0 {
-			base, retargeted := outbound.DeriveBase(doc, idx)
-			if err := a.store.SaveBase(base); err != nil {
-				fmt.Fprintf(a.out, "%s: cannot create base.json: %v\n", label, err)
-				failed++
-				continue
-			}
-			haveBase = true
-			note := ""
-			if retargeted > 0 {
-				note = fmt.Sprintf(" (%d routing rule(s) now point at %q)", retargeted, outbound.Tag)
-			}
-			fmt.Fprintf(a.out, "base.json: created from %s%s\n", label, note)
-		}
-
-		name := outbound.SanitizeName(fileStem(file))
-		if name == "" {
-			fmt.Fprintf(a.out, "%s: cannot derive a name, add it with: xs add <name> %s\n", label, file)
-			failed++
-			continue
-		}
-		profile := outbound.Profile{Outbounds: []map[string]any{ob}}
-		if other, dup := known[outbound.ProfileKey(profile)]; dup {
-			fmt.Fprintf(a.out, "%s: same outbound as %q, skipped\n", label, other)
-			continue
-		}
-		if err := a.store.Save(name, ob, *force); err != nil {
-			fmt.Fprintf(a.out, "%s: %v\n", label, err)
-			if !errors.Is(err, store.ErrExists) {
-				failed++
-			}
-			continue
-		}
-		known[outbound.ProfileKey(profile)] = name
-		imported++
-		fmt.Fprintf(a.out, "%s: imported as %s\n", label, name)
 	}
-
-	fmt.Fprintf(a.out, "%d outbound(s) imported\n", imported)
-	if !haveBase {
-		fmt.Fprintln(a.out, "note: base.json does not exist; import a complete Xray config to create it")
+	fmt.Fprintf(a.out, "imported %s\n", plural(im.imported, "outbound"))
+	if !im.haveBase {
+		fmt.Fprintln(a.out, "base.json does not exist; import a complete Xray config to create it")
 	}
 	if failed > 0 {
-		return fmt.Errorf("%d file(s) could not be imported", failed)
+		return fmt.Errorf("%s could not be imported", plural(failed, "file"))
+	}
+	return nil
+}
+
+// importer is the state of one import run.
+type importer struct {
+	*app
+	force    bool
+	active   string            // name of the outbound in use
+	known    map[string]string // profile key to stored name
+	haveBase bool
+	imported int
+}
+
+// add imports one file. Files that hold nothing new are reported and skipped.
+func (im *importer) add(ctx context.Context, file string) error {
+	label := filepath.Base(file)
+	doc, err := jsonx.ReadObject(expandHome(file))
+	if err != nil {
+		return err
+	}
+	profile, err := outbound.ReadProfile(doc)
+	if errors.Is(err, outbound.ErrNoProxy) {
+		fmt.Fprintf(im.out, "%s: no proxy outbound, skipped\n", label)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	if !im.haveBase && outbound.IsConfig(doc) {
+		base, retargeted := outbound.DeriveBase(doc)
+		if err := im.store.SaveBase(base); err != nil {
+			return fmt.Errorf("cannot create base.json: %w", err)
+		}
+		im.haveBase = true
+		fmt.Fprintf(im.out, "base.json: created from %s", label)
+		if retargeted > 0 {
+			fmt.Fprintf(im.out, " (%s now sent to %q)", plural(retargeted, "routing rule"), outbound.Tag)
+		}
+		fmt.Fprintln(im.out)
+	}
+
+	name := outbound.SanitizeName(fileStem(file))
+	if name == "" {
+		return fmt.Errorf("cannot derive a name; add it with: xs add <name> %s", file)
+	}
+	if other, dup := im.known[profile.Key()]; dup {
+		fmt.Fprintf(im.out, "%s: same outbound as %q, skipped\n", label, other)
+		return nil
+	}
+	if err := im.save(ctx, name, profile, im.force); errors.Is(err, store.ErrExists) {
+		fmt.Fprintf(im.out, "%s: %v\n", label, err)
+		return nil
+	} else if err != nil {
+		return err
+	}
+	im.known[profile.Key()] = name
+	im.imported++
+	fmt.Fprintf(im.out, "%s: imported as %s\n", label, name)
+	if name == im.active {
+		fmt.Fprintf(im.out, "%s is in use; run 'xs use %s' to apply the change\n", name, name)
 	}
 	return nil
 }
@@ -107,11 +131,13 @@ func (a *app) cmdImport(args []string) error {
 // a hand-copied config.json is recognized as a duplicate of the file it was
 // copied from instead of claiming its name.
 func (a *app) generatedLast(files []string) []string {
-	generated, _ := os.Stat(a.store.ConfigPath())
-	ordered := make([]string, 0, len(files))
-	var last []string
+	generated, err := os.Stat(a.store.ConfigPath())
+	if err != nil {
+		return files
+	}
+	var ordered, last []string
 	for _, f := range files {
-		if info, err := os.Stat(expandHome(f)); err == nil && generated != nil && os.SameFile(info, generated) {
+		if info, err := os.Stat(expandHome(f)); err == nil && os.SameFile(info, generated) {
 			last = append(last, f)
 			continue
 		}

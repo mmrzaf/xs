@@ -1,18 +1,23 @@
 package testutil
 
 import (
+	"bufio"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
-	"strconv"
+	"time"
 
 	"xs/internal/jsonx"
 )
 
-// FakeXrayEnv makes a test binary behave like `xray run -c <config>` instead
-// of running tests. The fake serves SOCKS5 on the config's inbound port. The
-// first outbound's address selects the behavior: "broken" exits with an
-// error, "blackhole" refuses every connection, anything else relays traffic.
+// FakeXrayEnv makes a test binary behave like `xray run -c stdin:` instead of
+// running tests. The fake is an HTTP CONNECT proxy on the unix socket of the
+// config's first inbound. The first outbound's address selects the behavior:
+// "broken" exits with an error, "blackhole" accepts every tunnel, logs a dial
+// error and closes it, "silent" accepts and never answers, anything else
+// relays traffic.
 const FakeXrayEnv = "XS_FAKE_XRAY"
 
 // RunFakeXray runs the fake xray when FakeXrayEnv is set. The second return
@@ -21,91 +26,65 @@ func RunFakeXray() (int, bool) {
 	if os.Getenv(FakeXrayEnv) != "1" {
 		return 0, false
 	}
-	return fakeXray(os.Args[1:]), true
+	fmt.Fprintf(os.Stderr, "Failed to start: main: %v\n", fakeXray(os.Args[1:]))
+	return 1, true
 }
 
-func fakeXray(args []string) int {
-	if len(args) < 3 || args[0] != "run" || args[1] != "-c" {
-		return 2
+// fakeXray serves until the process is killed. It only returns on a failure.
+func fakeXray(args []string) error {
+	if len(args) != 3 || args[0] != "run" || args[1] != "-c" || args[2] != "stdin:" {
+		return fmt.Errorf("unexpected arguments %q", args)
 	}
-	cfg, err := jsonx.ReadObject(args[2])
+	data, err := io.ReadAll(os.Stdin)
 	if err != nil {
-		os.Stderr.WriteString("fake xray: " + err.Error() + "\n")
-		return 1
+		return err
+	}
+	var cfg map[string]any
+	if err := jsonx.Decode(data, &cfg); err != nil {
+		return err
 	}
 	mode := jsonx.Str(jsonx.At(cfg, "outbounds", 0, "settings", "vnext", 0, "address"))
 	if mode == "broken" {
-		os.Stderr.WriteString("Failed to start: bad outbound\n")
-		return 1
+		return fmt.Errorf("failed to create server > app/proxyman/outbound: bad outbound")
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:"+jsonx.Str(jsonx.At(cfg, "inbounds", 0, "port")))
+	listener, err := net.Listen("unix", jsonx.Str(jsonx.At(cfg, "inbounds", 0, "listen")))
 	if err != nil {
-		os.Stderr.WriteString("fake xray: " + err.Error() + "\n")
-		return 1
+		return err
 	}
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
-			return 1
+			return err
 		}
-		go fakeSocks(conn, mode == "blackhole")
+		go fakeTunnel(conn, mode)
 	}
 }
 
-func fakeSocks(conn net.Conn, refuse bool) {
+func fakeTunnel(conn net.Conn, mode string) {
 	defer conn.Close()
-	buf := make([]byte, 300)
-	if _, err := io.ReadFull(conn, buf[:2]); err != nil {
+	reader := bufio.NewReader(conn)
+	req, err := http.ReadRequest(reader)
+	if err != nil || req.Method != http.MethodConnect {
 		return
 	}
-	if _, err := io.ReadFull(conn, buf[:int(buf[1])]); err != nil {
+	// Xray confirms the tunnel before it has reached the server.
+	io.WriteString(conn, "HTTP/1.1 200 Connection established\r\n\r\n")
+	switch mode {
+	case "blackhole":
+		fmt.Fprintln(os.Stderr, "2026/01/01 00:00:00.000000 [Info] [1] app/proxyman/outbound: failed to process outbound traffic"+
+			" > proxy/vless/outbound: failed to find an available destination"+
+			" > common/retry: [transport/internet/tcp: failed to dial to dest > dial tcp 192.0.2.1:443: connect: connection refused]"+
+			" > common/retry: all retry attempts failed")
+		return
+	case "silent":
+		time.Sleep(time.Minute)
 		return
 	}
-	conn.Write([]byte{5, 0})
-	if _, err := io.ReadFull(conn, buf[:4]); err != nil {
-		return
-	}
-	var host string
-	switch buf[3] {
-	case 1:
-		if _, err := io.ReadFull(conn, buf[:4]); err != nil {
-			return
-		}
-		host = net.IP(append([]byte(nil), buf[:4]...)).String()
-	case 3:
-		if _, err := io.ReadFull(conn, buf[:1]); err != nil {
-			return
-		}
-		n := int(buf[0])
-		if _, err := io.ReadFull(conn, buf[:n]); err != nil {
-			return
-		}
-		host = string(buf[:n])
-	case 4:
-		if _, err := io.ReadFull(conn, buf[:16]); err != nil {
-			return
-		}
-		host = net.IP(append([]byte(nil), buf[:16]...)).String()
-	default:
-		return
-	}
-	if _, err := io.ReadFull(conn, buf[:2]); err != nil {
-		return
-	}
-	port := int(buf[0])<<8 | int(buf[1])
-
-	failure := []byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0}
-	if refuse {
-		conn.Write(failure)
-		return
-	}
-	upstream, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	upstream, err := net.Dial("tcp", req.Host)
 	if err != nil {
-		conn.Write(failure)
 		return
 	}
 	defer upstream.Close()
-	conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
-	go io.Copy(upstream, conn)
+	go io.Copy(upstream, reader)
 	io.Copy(conn, upstream)
 }

@@ -1,311 +1,280 @@
 package switcher
 
 import (
+	"context"
 	"errors"
 	"os"
 	"reflect"
-	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"xs/internal/store"
 	"xs/internal/testutil"
 )
 
-func readFile(t *testing.T, path string) string {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(data)
+// fixture is a switcher on an empty config directory with a fake service.
+type fixture struct {
+	Switcher
+	t   *testing.T
+	ctl *testutil.FakeController
 }
 
-func fileMissing(path string) bool {
-	_, err := os.Stat(path)
-	return errors.Is(err, os.ErrNotExist)
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	ctl := &testutil.FakeController{}
+	return &fixture{Switcher{Store: store.Store{Dir: t.TempDir()}, Ctl: ctl}, t, ctl}
 }
 
-func dirNames(t *testing.T, dir string) []string {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
+func (f *fixture) apply(ctx context.Context, content string) (bool, error) {
+	return f.Apply(ctx, func() ([]byte, error) { return []byte(content), nil })
+}
+
+func (f *fixture) mustApply(contents ...string) {
+	f.t.Helper()
+	for _, content := range contents {
+		if _, err := f.apply(context.Background(), content); err != nil {
+			f.t.Fatal(err)
+		}
 	}
-	names := make([]string, 0, len(entries))
+}
+
+// expectFiles checks the whole config directory: "" means the file must not
+// exist, and nothing else may be left behind.
+func (f *fixture) expectFiles(config, prev string) {
+	f.t.Helper()
+	want := map[string]string{}
+	if config != "" {
+		want["config.json"] = config
+	}
+	if prev != "" {
+		want["config.json.prev"] = prev
+	}
+	got := map[string]string{}
+	entries, err := os.ReadDir(f.Store.Dir)
+	if err != nil {
+		f.t.Fatal(err)
+	}
 	for _, e := range entries {
-		names = append(names, e.Name())
+		data, err := os.ReadFile(f.Store.Dir + "/" + e.Name())
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		got[e.Name()] = string(data)
 	}
-	sort.Strings(names)
-	return names
+	if !reflect.DeepEqual(got, want) {
+		f.t.Errorf("config directory = %q, want %q", got, want)
+	}
 }
 
-func newSwitcher(t *testing.T, ctl *testutil.FakeController) Switcher {
+func expectError(t *testing.T, err error, parts ...string) {
 	t.Helper()
-	return Switcher{Store: store.Store{Dir: t.TempDir()}, Ctl: ctl}
-}
-
-func TestApplyVerifyFailureRestores(t *testing.T) {
-	ctl := &testutil.FakeController{}
-	sw := newSwitcher(t, ctl)
-	if _, err := sw.Apply([]byte("one")); err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatalf("no error, want one with %q", parts)
 	}
-	sw.Check = true
-	sw.Verify = func() error { return errors.New("no traffic") }
-
-	changed, err := sw.Apply([]byte("two"))
-	if changed || err == nil || !strings.Contains(err.Error(), "does not pass traffic") {
-		t.Fatalf("Apply = %v, %v", changed, err)
-	}
-	if got := readFile(t, sw.Store.ConfigPath()); got != "one" {
-		t.Errorf("config.json = %q, want the restored config", got)
-	}
-	if !fileMissing(sw.Store.PrevPath()) {
-		t.Error("config.json.prev must be cleared when there was no previous file")
-	}
-	if ctl.Restarts != 3 {
-		t.Errorf("restarts = %d, want 3 (initial, failed switch, rollback)", ctl.Restarts)
-	}
-}
-
-func TestApplyVerifySuccess(t *testing.T) {
-	ctl := &testutil.FakeController{}
-	sw := newSwitcher(t, ctl)
-	sw.Check = true
-	sw.Verify = func() error { return nil }
-	changed, err := sw.Apply([]byte("one"))
-	if err != nil || !changed {
-		t.Fatalf("Apply = %v, %v", changed, err)
-	}
-	if ctl.Settles != 1 {
-		t.Errorf("settles = %d, want 1 with Check", ctl.Settles)
-	}
-}
-
-func TestApplyWithoutCheckSkipsServiceChecks(t *testing.T) {
-	ctl := &testutil.FakeController{}
-	sw := newSwitcher(t, ctl)
-	sw.Verify = func() error { return errors.New("no traffic") }
-	ctl.SettleErrs = []error{errors.New("service died")}
-
-	changed, err := sw.Apply([]byte("one"))
-	if err != nil || !changed {
-		t.Fatalf("Apply = %v, %v", changed, err)
-	}
-	if ctl.Settles != 0 {
-		t.Errorf("settles = %d, want 0 without Check", ctl.Settles)
-	}
-}
-
-func TestApplyFirstConfig(t *testing.T) {
-	ctl := &testutil.FakeController{}
-	sw := newSwitcher(t, ctl)
-
-	changed, err := sw.Apply([]byte("one"))
-	if err != nil || !changed {
-		t.Fatalf("Apply = %v, %v", changed, err)
-	}
-	if got := readFile(t, sw.Store.ConfigPath()); got != "one" {
-		t.Errorf("config.json = %q", got)
-	}
-	if !fileMissing(sw.Store.PrevPath()) {
-		t.Error("config.json.prev must not exist after the first config")
-	}
-	if got := dirNames(t, sw.Store.Dir); !reflect.DeepEqual(got, []string{"config.json"}) {
-		t.Errorf("config directory = %v, want only config.json", got)
-	}
-	if ctl.Restarts != 1 || len(ctl.Tested) != 1 || ctl.Tested[0] != "one" {
-		t.Errorf("restarts = %d, tested = %q", ctl.Restarts, ctl.Tested)
-	}
-	info, err := os.Stat(sw.Store.ConfigPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("config.json mode = %v", info.Mode().Perm())
+	for _, part := range parts {
+		if !strings.Contains(err.Error(), part) {
+			t.Errorf("error = %q, want it to contain %q", err, part)
+		}
 	}
 }
 
 func TestApplyKeepsPrevious(t *testing.T) {
-	ctl := &testutil.FakeController{}
-	sw := newSwitcher(t, ctl)
-	for _, content := range []string{"one", "two", "three"} {
-		if _, err := sw.Apply([]byte(content)); err != nil {
-			t.Fatal(err)
-		}
+	f := newFixture(t)
+	restarted, err := f.apply(context.Background(), "one")
+	if err != nil || !restarted {
+		t.Fatalf("Apply = %v, %v", restarted, err)
 	}
-	if got := readFile(t, sw.Store.ConfigPath()); got != "three" {
-		t.Errorf("config.json = %q", got)
+	f.expectFiles("one", "")
+	if f.ctl.Restarts != 1 || !reflect.DeepEqual(f.ctl.Tested, []string{"one"}) {
+		t.Errorf("restarts = %d, tested = %q", f.ctl.Restarts, f.ctl.Tested)
 	}
-	if got := readFile(t, sw.Store.PrevPath()); got != "two" {
-		t.Errorf("config.json.prev = %q", got)
+	info, err := os.Stat(f.Store.ConfigPath())
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("config.json mode = %v, %v", info.Mode().Perm(), err)
 	}
-}
-
-func TestApplyUnchangedDoesNotRestart(t *testing.T) {
-	ctl := &testutil.FakeController{Active: true}
-	sw := newSwitcher(t, ctl)
-	if _, err := sw.Apply([]byte("one")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sw.Apply([]byte("two")); err != nil {
-		t.Fatal(err)
-	}
-	restarts := ctl.Restarts
-
-	changed, err := sw.Apply([]byte("two"))
-	if err != nil || changed {
-		t.Fatalf("Apply = %v, %v; want unchanged", changed, err)
-	}
-	if ctl.Restarts != restarts {
-		t.Error("an unchanged config must not restart the service")
-	}
-	if got := readFile(t, sw.Store.PrevPath()); got != "one" {
-		t.Errorf("config.json.prev = %q, want it untouched", got)
-	}
-
-	// Same content but the service is down: it is started again.
-	ctl.Active = false
-	changed, err = sw.Apply([]byte("two"))
-	if err != nil || !changed || ctl.Restarts != restarts+1 {
-		t.Errorf("inactive service: changed = %v, err = %v, restarts = %d", changed, err, ctl.Restarts)
-	}
-	if got := readFile(t, sw.Store.PrevPath()); got != "one" {
-		t.Errorf("config.json.prev = %q, want it untouched", got)
+	f.mustApply("two", "three")
+	f.expectFiles("three", "two")
+	if f.ctl.Settles != 0 {
+		t.Error("without a Check nothing may wait for the service")
 	}
 }
 
-func TestApplyCheckRechecksUnchangedConfig(t *testing.T) {
-	ctl := &testutil.FakeController{Active: true}
-	sw := newSwitcher(t, ctl)
-	if _, err := sw.Apply([]byte("one")); err != nil {
+func TestApplyUnchanged(t *testing.T) {
+	f := newFixture(t)
+	f.mustApply("one", "two")
+
+	restarted, err := f.apply(context.Background(), "two")
+	if err != nil || restarted || f.ctl.Restarts != 2 {
+		t.Errorf("Apply = %v, %v with %d restarts, want nothing touched", restarted, err, f.ctl.Restarts)
+	}
+
+	f.ctl.Down = true
+	restarted, err = f.apply(context.Background(), "two")
+	if err != nil || !restarted || f.ctl.Restarts != 3 {
+		t.Errorf("a stopped service: Apply = %v, %v with %d restarts", restarted, err, f.ctl.Restarts)
+	}
+	f.expectFiles("two", "one")
+}
+
+// xs was killed after writing config.json and before restarting the service.
+func TestApplyRestartsServiceOlderThanConfig(t *testing.T) {
+	f := newFixture(t)
+	f.mustApply("one")
+	later := time.Now().Add(time.Second)
+	if err := os.Chtimes(f.Store.ConfigPath(), later, later); err != nil {
 		t.Fatal(err)
 	}
-	restarts := ctl.Restarts
-	sw.Check = true
-	sw.Verify = func() error { return nil }
-	changed, err := sw.Apply([]byte("one"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if changed {
-		t.Error("the config did not change")
-	}
-	if ctl.Restarts != restarts+1 || ctl.Settles != 1 {
-		t.Errorf("checking an unchanged config must restart and settle: restarts=%d settles=%d", ctl.Restarts, ctl.Settles)
+	restarted, err := f.apply(context.Background(), "one")
+	if err != nil || !restarted || f.ctl.Restarts != 2 {
+		t.Errorf("Apply = %v, %v with %d restarts, want the service restarted", restarted, err, f.ctl.Restarts)
 	}
 }
 
 func TestApplyRejectedByXray(t *testing.T) {
-	ctl := &testutil.FakeController{}
-	sw := newSwitcher(t, ctl)
-	if _, err := sw.Apply([]byte("good")); err != nil {
-		t.Fatal(err)
+	f := newFixture(t)
+	f.mustApply("good")
+	f.ctl.TestErr = errors.New("xray rejected the config: unknown field")
+	_, err := f.apply(context.Background(), "bad")
+	if err == nil || err.Error() != f.ctl.TestErr.Error() {
+		t.Errorf("error = %v, want the validation error unchanged", err)
 	}
-
-	ctl.TestErr = errors.New("xray rejected the config: unknown field")
-	restarts := ctl.Restarts
-	_, err := sw.Apply([]byte("bad"))
-	if err == nil || err.Error() != ctl.TestErr.Error() {
-		t.Fatalf("error = %v, want the validation error unchanged", err)
-	}
-	if got := readFile(t, sw.Store.ConfigPath()); got != "good" {
-		t.Errorf("config.json = %q, must be untouched", got)
-	}
-	if !fileMissing(sw.Store.PrevPath()) {
-		t.Error("config.json.prev must not be written for a rejected config")
-	}
-	if ctl.Restarts != restarts {
+	f.expectFiles("good", "")
+	if f.ctl.Restarts != 1 {
 		t.Error("the service must not be restarted for a rejected config")
 	}
-	if got := dirNames(t, sw.Store.Dir); !reflect.DeepEqual(got, []string{"config.json"}) {
-		t.Errorf("staged file left behind: %v", got)
-	}
 }
 
-func TestApplyRollsBackWhenServiceFails(t *testing.T) {
-	ctl := &testutil.FakeController{}
-	sw := newSwitcher(t, ctl)
-	for _, content := range []string{"one", "two"} {
-		if _, err := sw.Apply([]byte(content)); err != nil {
-			t.Fatal(err)
-		}
+func TestApplyBuildError(t *testing.T) {
+	f := newFixture(t)
+	f.mustApply("good")
+	want := errors.New("cannot build")
+	if _, err := f.Apply(context.Background(), func() ([]byte, error) { return nil, want }); !errors.Is(err, want) {
+		t.Errorf("error = %v", err)
 	}
-	restarts := ctl.Restarts
-
-	// The service dies after restarting with "three"; the rollback restart works.
-	sw.Check = true
-	ctl.SettleErrs = []error{errors.New("service xray is failed after the restart")}
-	_, err := sw.Apply([]byte("three"))
-	if err == nil || !strings.Contains(err.Error(), "failed") || !strings.Contains(err.Error(), "restored") {
-		t.Fatalf("error = %v", err)
-	}
-	if got := readFile(t, sw.Store.ConfigPath()); got != "two" {
-		t.Errorf("config.json = %q, want the previous config back", got)
-	}
-	if got := readFile(t, sw.Store.PrevPath()); got != "one" {
-		t.Errorf("config.json.prev = %q, want it back to its old value", got)
-	}
-	if ctl.Restarts != restarts+2 {
-		t.Errorf("restarts = %d, want the failed restart plus the rollback restart", ctl.Restarts-restarts)
-	}
+	f.expectFiles("good", "")
 }
 
-func TestApplyRollbackWithoutPrev(t *testing.T) {
-	ctl := &testutil.FakeController{}
-	sw := newSwitcher(t, ctl)
-	if _, err := sw.Apply([]byte("one")); err != nil {
-		t.Fatal(err)
+func TestApplyRollsBack(t *testing.T) {
+	cases := map[string]struct {
+		fail func(*fixture)
+		want string
+	}{
+		"service dies": {
+			func(f *fixture) { f.ctl.SettleErrs = []error{errors.New("service is failed")} },
+			"service is failed",
+		},
+		"no traffic": {
+			func(f *fixture) { f.Check.Verify = func(context.Context) error { return errors.New("timeout") } },
+			"the service does not pass traffic: timeout",
+		},
 	}
-	sw.Check = true
-	ctl.SettleErrs = []error{errors.New("boom")}
-	if _, err := sw.Apply([]byte("two")); err == nil {
-		t.Fatal("expected an error")
-	}
-	if got := readFile(t, sw.Store.ConfigPath()); got != "one" {
-		t.Errorf("config.json = %q", got)
-	}
-	if !fileMissing(sw.Store.PrevPath()) {
-		t.Error("config.json.prev did not exist before and must not exist after the rollback")
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.mustApply("one", "two")
+			f.Check = &Check{Settle: time.Second}
+			c.fail(f)
+			restarted, err := f.apply(context.Background(), "three")
+			expectError(t, err, c.want, "the previous config was restored")
+			if restarted || f.ctl.Restarts != 4 {
+				t.Errorf("restarted = %v after %d restarts, want the failed one and the way back", restarted, f.ctl.Restarts)
+			}
+			f.expectFiles("two", "one")
+		})
 	}
 }
 
 func TestApplyFailureOnFirstConfig(t *testing.T) {
-	ctl := &testutil.FakeController{RestartErr: errors.New("no such unit")}
-	sw := newSwitcher(t, ctl)
-	if _, err := sw.Apply([]byte("one")); err == nil || !strings.Contains(err.Error(), "no such unit") {
-		t.Errorf("error = %v", err)
-	}
+	f := newFixture(t)
+	f.ctl.RestartErr = errors.New("no such unit")
+	_, err := f.apply(context.Background(), "one")
+	expectError(t, err, "no such unit", "removed again")
+	f.expectFiles("", "")
 }
 
-func TestApplyAlternatesWithBack(t *testing.T) {
-	ctl := &testutil.FakeController{}
-	sw := newSwitcher(t, ctl)
-	for _, content := range []string{"a", "b"} {
-		if _, err := sw.Apply([]byte(content)); err != nil {
+func TestApplyReportsFailedRollback(t *testing.T) {
+	f := newFixture(t)
+	f.mustApply("one")
+	f.ctl.RestartErr = errors.New("systemd is gone")
+	_, err := f.apply(context.Background(), "two")
+	expectError(t, err, "restoring the previous config also failed")
+	f.expectFiles("one", "")
+}
+
+func TestApplyCheckOnUnchangedConfig(t *testing.T) {
+	f := newFixture(t)
+	f.mustApply("one")
+	verified := 0
+	f.Check = &Check{Settle: time.Second, Verify: func(context.Context) error { verified++; return nil }}
+	restarted, err := f.apply(context.Background(), "one")
+	if err != nil || restarted || verified != 1 || f.ctl.Restarts != 1 {
+		t.Errorf("Apply = %v, %v; verified %d times, %d restarts; want a check without a restart",
+			restarted, err, verified, f.ctl.Restarts)
+	}
+
+	f.Check.Verify = func(context.Context) error { return errors.New("timeout") }
+	_, err = f.apply(context.Background(), "one")
+	expectError(t, err, "does not pass traffic", "was not changed")
+	if f.ctl.Restarts != 1 {
+		t.Error("a failed check of an unchanged config must not restart the service")
+	}
+	f.expectFiles("one", "")
+}
+
+func TestApplyInterrupted(t *testing.T) {
+	t.Run("before the switch", func(t *testing.T) {
+		f := newFixture(t)
+		f.mustApply("one")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := f.apply(ctx, "two"); !errors.Is(err, context.Canceled) {
+			t.Errorf("error = %v", err)
+		}
+		f.expectFiles("one", "")
+		if f.ctl.Restarts != 1 {
+			t.Error("the service must not be restarted")
+		}
+	})
+	t.Run("while the service settles", func(t *testing.T) {
+		f := newFixture(t)
+		f.mustApply("one")
+		ctx, cancel := context.WithCancel(context.Background())
+		f.Check = &Check{Settle: time.Second}
+		f.ctl.OnSettle = cancel
+		_, err := f.apply(ctx, "two")
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("error = %v", err)
+		}
+		expectError(t, err, "the previous config was restored")
+		f.expectFiles("one", "")
+		if f.ctl.Restarts != 3 {
+			t.Errorf("restarts = %d, want the way back to ignore the interruption", f.ctl.Restarts)
+		}
+	})
+	t.Run("while traffic is checked", func(t *testing.T) {
+		f := newFixture(t)
+		f.mustApply("one")
+		ctx, cancel := context.WithCancel(context.Background())
+		f.Check = &Check{Settle: time.Second, Verify: func(context.Context) error {
+			cancel()
+			return errors.New("request aborted")
+		}}
+		_, err := f.apply(ctx, "two")
+		if err == nil || strings.Contains(err.Error(), "does not pass traffic") {
+			t.Errorf("error = %v; an interrupted check says nothing about the traffic", err)
+		}
+		f.expectFiles("one", "")
+	})
+}
+
+func TestApplyPreviousSwapsBackAndForth(t *testing.T) {
+	f := newFixture(t)
+	f.mustApply("a", "b")
+	for _, want := range [][2]string{{"a", "b"}, {"b", "a"}} {
+		if _, err := f.Apply(context.Background(), f.Store.ReadPrev); err != nil {
 			t.Fatal(err)
 		}
-	}
-	// Applying the previous config swaps the two, as `xs back` does.
-	prev, err := sw.Store.ReadPrev()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sw.Apply(prev); err != nil {
-		t.Fatal(err)
-	}
-	if readFile(t, sw.Store.ConfigPath()) != "a" || readFile(t, sw.Store.PrevPath()) != "b" {
-		t.Errorf("config = %q, prev = %q", readFile(t, sw.Store.ConfigPath()), readFile(t, sw.Store.PrevPath()))
-	}
-	prev, err = sw.Store.ReadPrev()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sw.Apply(prev); err != nil {
-		t.Fatal(err)
-	}
-	if readFile(t, sw.Store.ConfigPath()) != "b" || readFile(t, sw.Store.PrevPath()) != "a" {
-		t.Errorf("config = %q, prev = %q", readFile(t, sw.Store.ConfigPath()), readFile(t, sw.Store.PrevPath()))
+		f.expectFiles(want[0], want[1])
 	}
 }

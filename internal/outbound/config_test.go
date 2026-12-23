@@ -1,9 +1,13 @@
-package outbound
+package outbound_test
 
 import (
+	"errors"
+	"reflect"
+	"strings"
 	"testing"
 
 	"xs/internal/jsonx"
+	"xs/internal/outbound"
 	"xs/internal/testutil"
 )
 
@@ -29,7 +33,7 @@ func TestMergeConfig(t *testing.T) {
 	before := jsonx.Canonical(base)
 	ob := testutil.VLESSOutbound("new.example")
 
-	cfg := Merge(base, ob)
+	cfg := outbound.Merge(base, outbound.Single(ob))
 
 	if jsonx.Canonical(base) != before {
 		t.Error("Merge modified the base")
@@ -49,42 +53,99 @@ func TestMergeConfig(t *testing.T) {
 }
 
 func TestMergeConfigWithoutBaseOutbounds(t *testing.T) {
-	cfg := Merge(map[string]any{"log": map[string]any{}}, testutil.VLESSOutbound("x"))
+	cfg := outbound.Merge(map[string]any{"log": map[string]any{}}, outbound.Single(testutil.VLESSOutbound("x")))
 	if outs := cfg["outbounds"].([]any); len(outs) != 1 {
 		t.Errorf("outbounds = %d, want 1", len(outs))
 	}
 }
 
-func TestExtractOutbound(t *testing.T) {
-	full := parseDoc(t, `{"outbounds": [
-		{"tag": "direct", "protocol": "freedom"},
-		{"tag": "my-vless", "protocol": "vless"},
-		{"tag": "block", "protocol": "blackhole"}
-	]}`)
-	ob, idx, ok := Extract(full)
-	if !ok || idx != 1 || ob["tag"] != "my-vless" {
-		t.Errorf("first non-local outbound: %v %d %v", ob, idx, ok)
+func TestReadProfile(t *testing.T) {
+	cases := map[string]struct {
+		doc  string
+		want []string // protocols, nil when there is no proxy outbound
+	}{
+		"first non-local outbound": {`{"outbounds": [
+			{"tag": "direct", "protocol": "freedom"},
+			{"tag": "my-vless", "protocol": "vless"},
+			{"tag": "block", "protocol": "blackhole"}]}`, []string{"vless"}},
+		"proxy tag preferred": {`{"outbounds": [
+			{"tag": "other", "protocol": "trojan"},
+			{"tag": "proxy", "protocol": "vless"}]}`, []string{"vless"}},
+		"with what it dials through": {`{"outbounds": [
+			{"tag": "proxy", "protocol": "vless", "streamSettings": {"xhttpSettings": {"extra": {"downloadSettings": {"sockopt": {"dialerProxy": "hop"}}}}}},
+			{"tag": "unrelated", "protocol": "trojan"},
+			{"tag": "hop", "protocol": "masque", "proxySettings": {"tag": "last"}},
+			{"tag": "last", "protocol": "freedom"}]}`, []string{"vless", "masque", "freedom"}},
+		"bare outbound":  {`{"protocol": "vless", "settings": {}}`, []string{"vless"}},
+		"chain":          {`{"chain": [{"protocol": "vless"}, {"tag": "hop", "protocol": "masque"}]}`, []string{"vless", "masque"}},
+		"only local":     {`{"outbounds": [{"tag": "direct", "protocol": "freedom"}]}`, nil},
+		"no outbounds":   {`{"inbounds": []}`, nil},
+		"empty outbound": {`{"outbounds": []}`, nil},
+	}
+	for name, c := range cases {
+		p, err := outbound.ReadProfile(parseDoc(t, c.doc))
+		if c.want == nil {
+			if !errors.Is(err, outbound.ErrNoProxy) {
+				t.Errorf("%s: error = %v, want ErrNoProxy", name, err)
+			}
+			continue
+		}
+		var got []string
+		for _, ob := range p.Outbounds {
+			got = append(got, jsonx.Str(ob["protocol"]))
+		}
+		if err != nil || !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %v, %v, want %v", name, got, err, c.want)
+		}
+	}
+}
+
+func TestReadProfileMissingDialer(t *testing.T) {
+	_, err := outbound.ReadProfile(parseDoc(t, `{"outbounds": [
+		{"tag": "proxy", "protocol": "vless", "streamSettings": {"sockopt": {"dialerProxy": "gone"}}}]}`))
+	if err == nil || !strings.Contains(err.Error(), `"gone"`) {
+		t.Errorf("error = %v, want the missing tag", err)
+	}
+}
+
+func TestDeriveBaseLeavesSupportToTheProfile(t *testing.T) {
+	cfg := parseDoc(t, `{
+		"outbounds": [
+			{"tag": "exit", "protocol": "vless", "streamSettings": {"sockopt": {"dialerProxy": "hop"}}},
+			{"tag": "hop", "protocol": "masque", "streamSettings": {"sockopt": {"dialerProxy": "direct"}}},
+			{"tag": "direct", "protocol": "freedom"}
+		],
+		"routing": {"rules": [{"outboundTag": "direct", "ip": ["geoip:private"]}]}
+	}`)
+	base, _ := outbound.DeriveBase(cfg)
+	if got := outbound.Outbounds(base); len(got) != 1 || jsonx.At(got, 0, "tag") != "direct" {
+		t.Errorf("base outbounds = %v, want only the one a rule uses", got)
 	}
 
-	tagged := parseDoc(t, `{"outbounds": [
-		{"tag": "other", "protocol": "trojan"},
-		{"tag": "proxy", "protocol": "vless"}
-	]}`)
-	if ob, idx, ok := Extract(tagged); !ok || idx != 1 || ob["protocol"] != "vless" {
-		t.Errorf("proxy tag preferred: %v %d %v", ob, idx, ok)
+	// Together they generate what was imported, without a duplicate tag.
+	p, err := outbound.ReadProfile(cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
+	var tags []string
+	for _, ob := range outbound.Outbounds(outbound.Merge(base, p)) {
+		tags = append(tags, jsonx.Str(jsonx.At(ob, "tag")))
+	}
+	if want := []string{"proxy", "hop", "direct"}; !reflect.DeepEqual(tags, want) {
+		t.Errorf("merged tags = %v, want %v", tags, want)
+	}
+}
 
-	bare := parseDoc(t, `{"protocol": "vless", "settings": {}}`)
-	if _, idx, ok := Extract(bare); !ok || idx != -1 {
-		t.Errorf("bare outbound: %d %v", idx, ok)
+func TestUndefinedRoutes(t *testing.T) {
+	base := parseDoc(t, `{
+		"outbounds": [{"tag": "direct", "protocol": "freedom"}],
+		"routing": {"rules": [{"outboundTag": "direct"}, {"outboundTag": "proxy"}, {"outboundTag": "blok"}, {"balancerTag": "b"}]}
+	}`)
+	if got := outbound.UndefinedRoutes(base); !reflect.DeepEqual(got, []string{"blok"}) {
+		t.Errorf("UndefinedRoutes = %v", got)
 	}
-
-	onlyLocal := parseDoc(t, `{"outbounds": [{"tag": "direct", "protocol": "freedom"}]}`)
-	if _, _, ok := Extract(onlyLocal); ok {
-		t.Error("a config with only local outbounds has no proxy outbound")
-	}
-	if _, _, ok := Extract(parseDoc(t, `{"inbounds": []}`)); ok {
-		t.Error("a config without outbounds has no proxy outbound")
+	if got := outbound.UndefinedRoutes(nil); got != nil {
+		t.Errorf("UndefinedRoutes(nil) = %v", got)
 	}
 }
 
@@ -102,7 +163,7 @@ func TestDeriveBase(t *testing.T) {
 		]}
 	}`)
 	before := jsonx.Canonical(cfg)
-	base, retargeted := DeriveBase(cfg, 0)
+	base, retargeted := outbound.DeriveBase(cfg)
 	if jsonx.Canonical(cfg) != before {
 		t.Error("DeriveBase modified its input")
 	}
@@ -120,7 +181,7 @@ func TestDeriveBase(t *testing.T) {
 	testutil.Expect(t, base, "in", "inbounds", 0, "tag")
 
 	only := parseDoc(t, `{"outbounds": [{"tag": "proxy", "protocol": "vless"}]}`)
-	base, retargeted = DeriveBase(only, 0)
+	base, retargeted = outbound.DeriveBase(only)
 	if _, has := base["outbounds"]; has || retargeted != 0 {
 		t.Errorf("base = %v, retargeted = %d", base, retargeted)
 	}
