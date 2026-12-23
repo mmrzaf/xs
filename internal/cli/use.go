@@ -15,8 +15,9 @@ func (a *app) cmdUse(ctx context.Context, args []string) error {
 	var opts probeOptions
 	flags := flag.NewFlagSet("use", flag.ContinueOnError)
 	fastestFlag := flags.Bool("fastest", false, "probe the outbounds and switch to the fastest reachable one")
+	checkFlag := flags.Bool("check", false, "wait for the service and verify that it passes traffic after switching")
 	opts.register(flags)
-	pos, err := a.parse("use <name>\n       xs use --fastest [--url URL] [--timeout D] [--parallel N] [--stability] [name...]", flags, args)
+	pos, err := a.parse("use [--check] <name>\n       xs use --fastest [--check] [--url URL] [--timeout D] [--parallel N] [--stability] [name...]", flags, args)
 	if err != nil {
 		return err
 	}
@@ -50,11 +51,11 @@ func (a *app) cmdUse(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	return a.switchTo(name)
+	return a.switchTo(name, *checkFlag)
 }
 
-func (a *app) switchTo(name string) error {
-	ob, err := a.store.Load(name)
+func (a *app) switchTo(name string, check bool) error {
+	profile, err := a.store.LoadProfile(name)
 	if err != nil {
 		return err
 	}
@@ -62,11 +63,11 @@ func (a *app) switchTo(name string) error {
 	if err != nil {
 		return err
 	}
-	data, err := jsonx.Encode(outbound.Merge(base, ob))
+	data, err := jsonx.Encode(outbound.MergeProfile(base, profile))
 	if err != nil {
 		return err
 	}
-	changed, err := a.newSwitcher().Apply(data)
+	changed, err := a.newSwitcher(check).Apply(data)
 	if err != nil {
 		return err
 	}

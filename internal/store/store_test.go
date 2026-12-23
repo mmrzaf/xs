@@ -104,6 +104,49 @@ func TestStoreRoundTrip(t *testing.T) {
 	}
 }
 
+func TestChainProfileRoundTrip(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	chain := outbound.Profile{Outbounds: []map[string]any{
+		{"tag": "exit", "protocol": "vless", "settings": map[string]any{}},
+		{"tag": "warp", "protocol": "masque", "settings": map[string]any{}},
+	}}
+	if err := s.SaveProfile("warp-chain", chain, false); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := jsonx.ReadObject(filepath.Join(s.Dir, "outbounds", "warp-chain.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, ok := doc["chain"].([]any)
+	if !ok || len(raw) != 2 {
+		t.Fatalf("stored chain = %v", doc)
+	}
+	testutil.Expect(t, doc, "proxy", "chain", 0, "tag")
+
+	loaded, err := s.LoadProfile("warp-chain")
+	if err != nil || loaded.ChainLen() != 2 || loaded.Primary()["tag"] != "proxy" {
+		t.Fatalf("LoadProfile = %+v, %v", loaded, err)
+	}
+	if primary, err := s.Load("warp-chain"); err != nil || primary["tag"] != "proxy" {
+		t.Fatalf("Load = %+v, %v", primary, err)
+	}
+
+	base := map[string]any{"inbounds": []any{}}
+	if err := s.SaveBase(base); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := jsonx.Encode(outbound.MergeProfile(base, loaded))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.ConfigPath(), cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Active(); got != "warp-chain" {
+		t.Errorf("Active = %q, want warp-chain", got)
+	}
+}
+
 func TestActive(t *testing.T) {
 	s := Store{Dir: t.TempDir()}
 	for _, name := range []string{"a", "b"} {
@@ -116,6 +159,9 @@ func TestActive(t *testing.T) {
 	}
 
 	base := map[string]any{"inbounds": []any{}}
+	if err := s.SaveBase(base); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"a", "b"} {
 		ob, _ := s.Load(name)
 		data, err := jsonx.Encode(outbound.Merge(base, ob))

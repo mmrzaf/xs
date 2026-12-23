@@ -74,6 +74,42 @@ func writeTestFile(t *testing.T, dir, name, content string) string {
 	return path
 }
 
+func TestAddChainAndUse(t *testing.T) {
+	app, out, _ := newTestApp(t)
+	dir := app.store.Dir
+	base := writeTestFile(t, dir, "base-source.json", sampleConfig("proxy", "base.example"))
+	app.mustRun(t, "import", base)
+
+	chain := writeTestFile(t, dir, "warp-chain.json", `{
+	  "chain": [
+	    {
+	      "tag": "exit",
+	      "protocol": "vless",
+	      "settings": {"vnext": [{"address": "exit.example", "port": 443, "users": [{"id": "u", "encryption": "none"}]}]},
+	      "streamSettings": {"network": "tcp", "sockopt": {"dialerProxy": "warp"}}
+	    },
+	    {"tag": "warp", "protocol": "masque", "settings": {"address": "warp.example", "port": 443}}
+	  ]
+	}`)
+	app.mustRun(t, "add", "warp-chain", chain)
+	app.mustRun(t, "use", "warp-chain")
+
+	if got := app.store.Active(); got != "warp-chain" {
+		t.Fatalf("Active = %q\n%s", got, out)
+	}
+	generated, err := jsonx.ReadObject(app.store.ConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.Expect(t, generated, "proxy", "outbounds", 0, "tag")
+	testutil.Expect(t, generated, "warp", "outbounds", 0, "streamSettings", "sockopt", "dialerProxy")
+	testutil.Expect(t, generated, "warp", "outbounds", 1, "tag")
+	testutil.Expect(t, generated, "direct", "outbounds", 2, "tag")
+	if got := generated["outbounds"].([]any); len(got) != 3 {
+		t.Fatalf("generated outbounds = %v", got)
+	}
+}
+
 func TestImportUseBack(t *testing.T) {
 	app, out, ctl := newTestApp(t)
 	dir := app.store.Dir
@@ -303,6 +339,31 @@ func TestUseErrors(t *testing.T) {
 	}
 	if err := runErr(app, "frobnicate"); !errors.As(err, &usage) {
 		t.Errorf("unknown command: %v", err)
+	}
+}
+
+func TestUseCheck(t *testing.T) {
+	app, _, ctl := newTestApp(t)
+	if err := app.store.SaveBase(map[string]any{"inbounds": []any{}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if err := app.store.Save(name, testutil.VLESSOutbound(name+".example"), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	app.mustRun(t, "use", "a")
+	if ctl.Settles != 0 {
+		t.Errorf("a plain use must not wait for the service: settles = %d", ctl.Settles)
+	}
+	app.mustRun(t, "use", "--check", "b")
+	if ctl.Settles != 1 {
+		t.Errorf("use --check settles = %d, want 1", ctl.Settles)
+	}
+	app.mustRun(t, "back", "--check")
+	if ctl.Settles != 2 {
+		t.Errorf("back --check settles = %d, want 2", ctl.Settles)
 	}
 }
 
@@ -556,7 +617,6 @@ func TestVerifyService(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	app.verify = true
 	app.verifyURL = "http://example.com/"
 
 	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

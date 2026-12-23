@@ -38,6 +38,10 @@ Requires Go 1.22 or newer to build. The binary has no dependencies.
   outbounds in `base.json`, such as `direct` and `block`, are kept.
 - The active outbound is found by comparing `config.json` with the stored
   outbounds, so there is no separate state file.
+- A file may also be a chain profile: `{"chain": [outbound, ...]}`. The first
+  outbound carries traffic; later outbounds support it, for example a WARP first
+  hop named by `sockopt.dialerProxy`. `use` places the first as `proxy` and keeps
+  the support outbounds; `probe` includes all of them.
 
 ## Getting started with an existing folder
 
@@ -82,7 +86,8 @@ To keep the service running after logout and start it at boot, run
 | `xs add [name] <link\|file>` | Add an outbound from a `vless://` link, a bare outbound JSON file, or a complete Xray config. The name defaults to the link's `#fragment` or the file name. `--force` replaces an existing one. |
 | `xs import <config>...` | Import the proxy outbound of complete Xray configs and create `base.json` if it is missing. `--force` replaces existing outbounds. |
 | `xs ls` | List outbounds. `*` marks the active one. |
-| `xs use <name>` | Switch to an outbound. The name may be abbreviated. |
+| `xs use <name>` | Switch to an outbound and restart the service. The name may be abbreviated. |
+| `xs use --check <name>` | Also wait for the service to stay up and verify that it passes traffic. |
 | `xs use --fastest [name...]` | Probe the outbounds (all by default) and switch to the fastest reachable one. |
 | `xs back` | Return to the previous config. Running it again switches forward again. |
 | `xs probe [name...]` | Test outbounds and print status and latency, optionally with throughput and jitter. Names may be abbreviated. |
@@ -101,7 +106,9 @@ Options that go before the command:
 | `--service NAME` | `XS_SERVICE` | `xray` |
 | `--settle D` | | `5s` |
 | `--verify-url URL` | | `https://www.gstatic.com/generate_204` |
-| `--no-verify` | | off |
+
+`--settle` and `--verify-url` only apply when `use` or `back` is given
+`--check`.
 
 `probe` and `use --fastest` accept `--url` (default
 `https://www.gstatic.com/generate_204`), `--timeout` (default `5s`),
@@ -135,17 +142,21 @@ xs use 155
 3. Runs `xray run -test -c` on it. A config xray rejects is never installed.
 4. Saves the current `config.json` as `config.json.prev`.
 5. Replaces `config.json` atomically and runs `systemctl --user restart xray`.
+
+Without `--check`, that is the whole switch: `xs` returns as soon as
+`systemctl restart` succeeds, typically in well under a second. `--check` adds
+two post-restart checks:
+
 6. Waits up to `--settle` (default `5s`) for the service to stay active.
 7. Fetches `--verify-url` through the service's loopback HTTP or SOCKS inbound.
    A config that starts but does not carry traffic is rolled back too.
 
 If a step fails, the previous `config.json` and `config.json.prev` are
 restored, the service is restarted again, and the error includes the last
-journal lines. `--no-verify` skips the traffic check. The check is only as good
-as the URL: a routing rule that sends `--verify-url` to `direct` (or a server
-that blocks that destination) will make a healthy config look broken, and a
-blocked verify URL rolls a good config back. Pick a URL that goes through the
-proxy.
+journal lines. The traffic check is only as good as the URL: a routing rule
+that sends `--verify-url` to `direct` (or a server that blocks that
+destination) will make a healthy config look broken, and a blocked verify URL
+rolls a good config back. Pick a URL that goes through the proxy.
 
 When the generated config is identical to the current one and the service is
 active, nothing is touched and the service is not restarted. That makes
@@ -290,9 +301,9 @@ reduced to letters, digits, `.`, `_` and `-`; when nothing usable remains it is
   `--stability-mode down` if you only care about download. Changing between
   mobile networks and comparing the same outbounds is often more informative
   than one run.
-- **`use` rolls back even though the server is up.** The verify URL was
-  blocked or routed `direct`. Pick `--verify-url`, or skip the check with
-  `--no-verify`. The error includes the last journal lines.
+- **`use --check` rolls back even though the server is up.** The verify URL was
+  blocked or routed `direct`. Pick `--verify-url`, or drop `--check` to skip
+  the post-restart checks. The error includes the last journal lines.
 - **`xs doctor`** checks the directory, base, outbounds, binary, service and
   generated config in one pass.
 

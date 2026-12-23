@@ -11,21 +11,7 @@ import (
 // in the base that already carries Tag is dropped. The inputs are not
 // modified.
 func Merge(base, ob map[string]any) map[string]any {
-	cfg := make(map[string]any, len(base)+1)
-	for k, v := range base {
-		cfg[k] = v
-	}
-	outbounds := []any{WithTag(ob)}
-	if existing, ok := base["outbounds"].([]any); ok {
-		for _, o := range existing {
-			if m, ok := o.(map[string]any); ok && m["tag"] == Tag {
-				continue
-			}
-			outbounds = append(outbounds, o)
-		}
-	}
-	cfg["outbounds"] = outbounds
-	return cfg
+	return MergeProfile(base, Profile{Outbounds: []map[string]any{ob}})
 }
 
 // findProxyOutbound locates the proxy outbound of a complete Xray config: the

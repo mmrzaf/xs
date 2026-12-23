@@ -31,8 +31,8 @@ func (a *app) cmdImport(args []string) error {
 		return err
 	}
 	for _, name := range existing {
-		if ob, err := a.store.Load(name); err == nil {
-			known[jsonx.Canonical(outbound.WithTag(ob))] = name
+		if p, err := a.store.LoadProfile(name); err == nil {
+			known[outbound.ProfileKey(p)] = name
 		}
 	}
 	haveBase := false
@@ -76,7 +76,8 @@ func (a *app) cmdImport(args []string) error {
 			failed++
 			continue
 		}
-		if other, dup := known[jsonx.Canonical(outbound.WithTag(ob))]; dup {
+		profile := outbound.Profile{Outbounds: []map[string]any{ob}}
+		if other, dup := known[outbound.ProfileKey(profile)]; dup {
 			fmt.Fprintf(a.out, "%s: same outbound as %q, skipped\n", label, other)
 			continue
 		}
@@ -87,7 +88,7 @@ func (a *app) cmdImport(args []string) error {
 			}
 			continue
 		}
-		known[jsonx.Canonical(outbound.WithTag(ob))] = name
+		known[outbound.ProfileKey(profile)] = name
 		imported++
 		fmt.Fprintf(a.out, "%s: imported as %s\n", label, name)
 	}

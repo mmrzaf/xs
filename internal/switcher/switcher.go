@@ -25,12 +25,16 @@ type Controller interface {
 }
 
 // Switcher installs a new config.json and restarts the service, undoing the
-// change when the service does not come up or does not pass traffic.
+// change when the service does not come up.
 type Switcher struct {
 	Store store.Store
 	Ctl   Controller
-	// Verify, when set, checks that the restarted service actually carries
-	// traffic. A failure rolls the switch back.
+	// Check makes Apply wait for the service to stay active after the restart
+	// and verify that it carries traffic. Without it Apply returns as soon as
+	// the restart command succeeds.
+	Check bool
+	// Verify, when set and Check is on, checks that the restarted service
+	// actually carries traffic. A failure rolls the switch back.
 	Verify func() error
 }
 
@@ -39,10 +43,11 @@ type Switcher struct {
 // nothing is touched and the service is not restarted.
 //
 // Steps: take the config lock, validate the candidate with xray, keep the
-// current config as config.json.prev, move the candidate into place, restart,
-// wait for the service to stay active, and verify that it passes traffic. If
-// the restart or the verification fails, the previous config.json and
-// config.json.prev are put back and the service is restarted again.
+// current config as config.json.prev, move the candidate into place, and
+// restart. With Check, it also waits for the service to stay active and
+// verifies that it passes traffic. If the restart or a check fails, the
+// previous config.json and config.json.prev are put back and the service is
+// restarted again.
 func (s Switcher) Apply(data []byte) (bool, error) {
 	unlock, err := s.Store.Lock()
 	if err != nil {
@@ -54,9 +59,12 @@ func (s Switcher) Apply(data []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if old != nil && bytes.Equal(old, data) && s.Ctl.IsActive() {
+	contentChanged := old == nil || !bytes.Equal(old, data)
+	wasActive := s.Ctl.IsActive()
+	if !contentChanged && wasActive && !s.Check {
 		return false, nil
 	}
+	changedConfig := contentChanged || !wasActive
 
 	staged, err := s.Store.Stage(data)
 	if err != nil {
@@ -71,7 +79,7 @@ func (s Switcher) Apply(data []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if old != nil && !bytes.Equal(old, data) {
+	if contentChanged && old != nil {
 		if err := s.Store.WritePrev(old); err != nil {
 			return false, err
 		}
@@ -83,12 +91,12 @@ func (s Switcher) Apply(data []byte) (bool, error) {
 	if err := s.restart(); err != nil {
 		return false, s.restore(old, oldPrev, err)
 	}
-	if s.Verify != nil {
+	if s.Check && s.Verify != nil {
 		if err := s.Verify(); err != nil {
 			return false, s.restore(old, oldPrev, fmt.Errorf("the service does not pass traffic: %w", err))
 		}
 	}
-	return true, nil
+	return changedConfig, nil
 }
 
 // restore puts the previous config back after a failed switch. Without a
@@ -107,7 +115,10 @@ func (s Switcher) restart() error {
 	if err := s.Ctl.Restart(); err != nil {
 		return err
 	}
-	return s.Ctl.Settle()
+	if s.Check {
+		return s.Ctl.Settle()
+	}
+	return nil
 }
 
 // rollback puts the previous config.json and config.json.prev back and

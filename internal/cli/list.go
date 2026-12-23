@@ -30,12 +30,15 @@ func (a *app) cmdList(args []string) error {
 	tw := tabwriter.NewWriter(a.out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "\tNAME\tPROTOCOL\tSERVER\tTRANSPORT")
 	for _, name := range names {
-		ob, err := a.store.Load(name)
+		profile, err := a.store.LoadProfile(name)
 		if err != nil {
 			fmt.Fprintf(a.errOut, "xs: %v\n", err)
 			continue
 		}
-		info := outbound.Describe(ob)
+		info := outbound.Describe(profile.Primary())
+		if profile.ChainLen() > 1 {
+			info.Transport += " +chain"
+		}
 		mark := ""
 		if name == active {
 			mark = "*"

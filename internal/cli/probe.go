@@ -13,6 +13,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"xs/internal/outbound"
 	"xs/internal/probe"
 )
 
@@ -154,19 +155,19 @@ func (a *app) probeNames(ctx context.Context, names []string, opts probeOptions,
 	}
 
 	var unique []string
-	var outbounds []map[string]any
+	var profiles []outbound.Profile
 	seen := map[string]bool{}
 	for _, name := range names {
 		if seen[name] {
 			continue
 		}
 		seen[name] = true
-		ob, err := a.store.Load(name)
+		profile, err := a.store.LoadProfile(name)
 		if err != nil {
 			return nil, err
 		}
 		unique = append(unique, name)
-		outbounds = append(outbounds, ob)
+		profiles = append(profiles, profile)
 	}
 
 	bin, err := a.binPath()
@@ -201,7 +202,7 @@ func (a *app) probeNames(ctx context.Context, names []string, opts probeOptions,
 		done++
 		fmt.Fprintf(a.errOut, "\rprobing %d/%d: %s %s\x1b[K", done, len(unique), r.Name, r.State())
 	}
-	results := p.ProbeAll(ctx, unique, outbounds, opts.parallel)
+	results := p.ProbeAll(ctx, unique, profiles, opts.parallel)
 	if progress {
 		fmt.Fprint(a.errOut, "\r\x1b[K")
 	}

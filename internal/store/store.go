@@ -127,23 +127,54 @@ func ambiguousName(query string, names []string) error {
 		query, strings.Join(names, "\n  "))
 }
 
-// Load reads a stored outbound.
+// Load reads the traffic-carrying outbound of a stored profile.
 func (s Store) Load(name string) (map[string]any, error) {
-	if !outbound.ValidName(name) {
-		return nil, fmt.Errorf("invalid outbound name %q", name)
+	p, err := s.LoadProfile(name)
+	if err != nil {
+		return nil, err
 	}
-	ob, err := jsonx.ReadObject(s.outboundPath(name))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("unknown outbound %q (see: xs ls)", name)
+	if p.Primary() == nil {
+		return nil, fmt.Errorf("outbound %q is empty", name)
 	}
-	return ob, err
+	return p.Primary(), nil
 }
 
-// Save stores an outbound under name, tagged with outbound.Tag. An existing
-// outbound is only replaced when overwrite is set.
+// LoadProfile reads a stored profile, including any support outbounds.
+func (s Store) LoadProfile(name string) (outbound.Profile, error) {
+	if !outbound.ValidName(name) {
+		return outbound.Profile{}, fmt.Errorf("invalid outbound name %q", name)
+	}
+	doc, err := jsonx.ReadObject(s.outboundPath(name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return outbound.Profile{}, fmt.Errorf("unknown outbound %q (see: xs ls)", name)
+	}
+	if err != nil {
+		return outbound.Profile{}, err
+	}
+	p, ok := outbound.ProfileFromDoc(doc)
+	if !ok {
+		return outbound.Profile{}, fmt.Errorf("outbound %q has no valid outbounds", name)
+	}
+	if err := p.Validate(); err != nil {
+		return outbound.Profile{}, fmt.Errorf("outbound %q: %w", name, err)
+	}
+	return p, nil
+}
+
+// Save stores a single outbound under name, tagged with outbound.Tag.
 func (s Store) Save(name string, ob map[string]any, overwrite bool) error {
+	return s.SaveProfile(name, outbound.Profile{Outbounds: []map[string]any{ob}}, overwrite)
+}
+
+// SaveProfile stores one profile. A single outbound keeps the legacy bare
+// object format; a chain is stored as {"chain": [...]}. The first outbound is
+// tagged proxy, and support outbounds keep their tags.
+func (s Store) SaveProfile(name string, p outbound.Profile, overwrite bool) error {
 	if !outbound.ValidName(name) {
 		return fmt.Errorf("invalid outbound name %q (use letters, digits, '.', '_' and '-')", name)
+	}
+	if err := p.Validate(); err != nil {
+		return err
 	}
 	path := s.outboundPath(name)
 	if !overwrite {
@@ -153,7 +184,18 @@ func (s Store) Save(name string, ob map[string]any, overwrite bool) error {
 			return err
 		}
 	}
-	data, err := jsonx.Encode(outbound.WithTag(ob))
+	var doc any
+	if len(p.Outbounds) == 1 {
+		doc = outbound.WithTag(p.Outbounds[0])
+	} else {
+		chain := make([]any, 0, len(p.Outbounds))
+		chain = append(chain, outbound.WithTag(p.Outbounds[0]))
+		for _, ob := range p.Outbounds[1:] {
+			chain = append(chain, ob)
+		}
+		doc = map[string]any{"chain": chain}
+	}
+	data, err := jsonx.Encode(doc)
 	if err != nil {
 		return err
 	}
@@ -245,20 +287,14 @@ func (s Store) Active() string {
 	if err != nil {
 		return ""
 	}
-	outbounds, _ := cfg["outbounds"].([]any)
-	current := ""
-	for _, o := range outbounds {
-		if m, ok := o.(map[string]any); ok && m["tag"] == outbound.Tag {
-			current = jsonx.Canonical(m)
-			break
-		}
-	}
-	if current == "" {
+	base, err := s.LoadBase()
+	if err != nil {
 		return ""
 	}
+	current := jsonx.Canonical(cfg)
 	names, _ := s.List()
 	for _, name := range names {
-		if ob, err := s.Load(name); err == nil && jsonx.Canonical(outbound.WithTag(ob)) == current {
+		if p, err := s.LoadProfile(name); err == nil && jsonx.Canonical(outbound.MergeProfile(base, p)) == current {
 			return name
 		}
 	}

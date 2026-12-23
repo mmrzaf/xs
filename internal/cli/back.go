@@ -8,7 +8,8 @@ import (
 
 func (a *app) cmdBack(args []string) error {
 	flags := flag.NewFlagSet("back", flag.ContinueOnError)
-	pos, err := a.parse("back", flags, args)
+	checkFlag := flags.Bool("check", false, "wait for the service and verify that it passes traffic after switching")
+	pos, err := a.parse("back [--check]", flags, args)
 	if err != nil {
 		return err
 	}
@@ -22,7 +23,7 @@ func (a *app) cmdBack(args []string) error {
 	if prev == nil {
 		return errors.New("there is no previous config to go back to")
 	}
-	if _, err := a.newSwitcher().Apply(prev); err != nil {
+	if _, err := a.newSwitcher(*checkFlag).Apply(prev); err != nil {
 		return err
 	}
 	if name := a.store.Active(); name != "" {

@@ -35,6 +35,7 @@ const (
 	sustainedFrom  = 1 << 20
 	minSustained   = 512 << 10
 	throttleRatio  = 0.5
+	throttleFloor  = 8 << 20 // below this sustained rate, compare with the burst
 	jitterInterval = 200 * time.Millisecond
 
 	// MaxDownloadChunk is the largest download request the probe issues. The
@@ -131,8 +132,8 @@ type Prober struct {
 	OnResult  func(Result) // called as each outbound finishes, may be nil
 }
 
-// ProbeAll probes the outbounds concurrently. Results keep the order of names.
-func (p Prober) ProbeAll(ctx context.Context, names []string, outbounds []map[string]any, parallel int) []Result {
+// ProbeAll probes the profiles concurrently. Results keep the order of names.
+func (p Prober) ProbeAll(ctx context.Context, names []string, profiles []outbound.Profile, parallel int) []Result {
 	if parallel < 1 {
 		parallel = 1
 	}
@@ -159,16 +160,20 @@ func (p Prober) ProbeAll(ctx context.Context, names []string, outbounds []map[st
 				finish(i, Result{Name: names[i], Err: "cancelled"})
 				return
 			}
-			finish(i, p.probe(ctx, names[i], outbounds[i]))
+			finish(i, p.probe(ctx, names[i], profiles[i]))
 		}()
 	}
 	wg.Wait()
 	return results
 }
 
-// probe tests a single outbound.
-func (p Prober) probe(ctx context.Context, name string, ob map[string]any) Result {
+// probe tests one profile.
+func (p Prober) probe(ctx context.Context, name string, profile outbound.Profile) Result {
 	res := Result{Name: name}
+	if profile.Primary() == nil {
+		res.Err = "profile has no outbounds"
+		return res
+	}
 	fail := func(format string, args ...any) Result {
 		res.Err = fmt.Sprintf(format, args...)
 		return res
@@ -183,7 +188,7 @@ func (p Prober) probe(ctx context.Context, name string, ob map[string]any) Resul
 		return fail("%v", err)
 	}
 	defer os.RemoveAll(dir)
-	data, err := jsonx.Encode(probeConfig(port, ob))
+	data, err := jsonx.Encode(probeConfig(port, profile))
 	if err != nil {
 		return fail("%v", err)
 	}
@@ -547,9 +552,11 @@ func (t *Transfer) markAt(n int64, fallback bool) *mark {
 }
 
 // Throttled reports whether the transfer started fast and then slowed sharply.
+// A high sustained rate is never throttled: loopback and very fast links can
+// make the short burst window look artificially faster than the sustained one.
 func (t *Transfer) Throttled() bool {
 	return t != nil && t.Err == "" && t.Burst > 0 && t.Sustained > 0 &&
-		t.Sustained < t.Burst*throttleRatio
+		t.Sustained < throttleFloor && t.Sustained < t.Burst*throttleRatio
 }
 
 // Throttled reports whether either direction was throttled.
@@ -615,8 +622,20 @@ func better(a, b Result) bool {
 }
 
 // probeConfig is the config of a probe instance: a SOCKS inbound on loopback
-// and the outbound under test as the only (hence default) outbound.
-func probeConfig(port int, ob map[string]any) map[string]any {
+// and the profile under test. The first outbound is the default; support
+// outbounds remain available by tag (for example a WARP dialerProxy).
+func probeConfig(port int, profile outbound.Profile) map[string]any {
+	outbounds := make([]any, 0, len(profile.Outbounds))
+	for i, ob := range profile.Outbounds {
+		if i == 0 {
+			outbounds = append(outbounds, outbound.WithTag(ob))
+			continue
+		}
+		if ob["tag"] == outbound.Tag {
+			continue
+		}
+		outbounds = append(outbounds, ob)
+	}
 	return map[string]any{
 		"log": map[string]any{"loglevel": "warning"},
 		"inbounds": []any{map[string]any{
@@ -626,7 +645,7 @@ func probeConfig(port int, ob map[string]any) map[string]any {
 			"protocol": "socks",
 			"settings": map[string]any{"auth": "noauth", "udp": false},
 		}},
-		"outbounds": []any{outbound.WithTag(ob)},
+		"outbounds": outbounds,
 	}
 }
 

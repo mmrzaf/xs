@@ -25,7 +25,6 @@ type app struct {
 	binPath   func() (string, error) // xray binary used for probing
 	out       io.Writer
 	errOut    io.Writer
-	verify    bool
 	verifyURL string
 }
 
@@ -39,7 +38,6 @@ func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	service := global.String("service", envOr("XS_SERVICE", "xray"), "")
 	settle := global.Duration("settle", 5*time.Second, "")
 	verifyURL := global.String("verify-url", defaultProbeURL, "")
-	noVerify := global.Bool("no-verify", false, "")
 	showVersion := global.Bool("version", false, "")
 	if err := global.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -88,7 +86,6 @@ func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		binPath:   xr.Bin,
 		out:       stdout,
 		errOut:    stderr,
-		verify:    !*noVerify,
 		verifyURL: *verifyURL,
 	}
 
@@ -130,10 +127,6 @@ func (a *app) Run(ctx context.Context, command string, args []string) error {
 	}
 }
 
-func (a *app) newSwitcher() switcher.Switcher {
-	s := switcher.Switcher{Store: a.store, Ctl: a.ctl}
-	if a.verify {
-		s.Verify = a.verifyService
-	}
-	return s
+func (a *app) newSwitcher(check bool) switcher.Switcher {
+	return switcher.Switcher{Store: a.store, Ctl: a.ctl, Check: check, Verify: a.verifyService}
 }

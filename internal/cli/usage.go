@@ -11,10 +11,11 @@ Usage:
   xs [options] <command> [arguments]
 
 Commands:
-  add [name] <link|file>   add an outbound from a vless:// link or a JSON file
+  add [name] <link|file>   add an outbound or chain from a vless:// link or JSON
   import <config>...       import outbounds from complete Xray configs; creates
                            base.json from the first one when it is missing
-  ls                       list outbounds; * marks the active one
+  ls                       list outbounds; * marks the active one; +chain marks
+                           a profile with support outbounds
   use <name>               switch to an outbound and restart xray
   use --fastest [name...]  probe outbounds and switch to the fastest one
   back                     return to the previous config
@@ -26,15 +27,22 @@ Commands:
 Names may be abbreviated to any unique part, including a different case. If
 several outbounds match, xs lists them and asks for a longer name.
 
+A JSON profile may be a chain: {"chain": [outbound, ...]}. The first outbound
+carries traffic; later outbounds support it, for example a WARP first hop named
+by sockopt.dialerProxy. use, probe and ls handle chains like any other profile.
+
+use and back return as soon as the service restarts. Pass --check to wait for
+the service to stay up and to fetch --verify-url through it; a config that
+fails either check is rolled back.
+
 Options:
   --dir DIR         config directory (env XS_DIR, default <user config dir>/xray)
   --xray-bin PATH   xray binary (env XS_XRAY_BIN, default: xray on PATH,
                     then ~/.local/bin/xray)
   --service NAME    systemd user unit (env XS_SERVICE, default xray)
-  --settle D        how long a restarted service must stay active (default 5s)
-  --verify-url URL  URL fetched through the service after a switch
+  --settle D        with --check, how long the service must stay active (default 5s)
+  --verify-url URL  with --check, URL fetched through the service after a switch
                     (default https://www.gstatic.com/generate_204)
-  --no-verify       do not check that the service passes traffic
 
 Run 'xs <command> -h' for the options of a command.
 `

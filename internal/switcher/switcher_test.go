@@ -51,6 +51,7 @@ func TestApplyVerifyFailureRestores(t *testing.T) {
 	if _, err := sw.Apply([]byte("one")); err != nil {
 		t.Fatal(err)
 	}
+	sw.Check = true
 	sw.Verify = func() error { return errors.New("no traffic") }
 
 	changed, err := sw.Apply([]byte("two"))
@@ -71,10 +72,29 @@ func TestApplyVerifyFailureRestores(t *testing.T) {
 func TestApplyVerifySuccess(t *testing.T) {
 	ctl := &testutil.FakeController{}
 	sw := newSwitcher(t, ctl)
+	sw.Check = true
 	sw.Verify = func() error { return nil }
 	changed, err := sw.Apply([]byte("one"))
 	if err != nil || !changed {
 		t.Fatalf("Apply = %v, %v", changed, err)
+	}
+	if ctl.Settles != 1 {
+		t.Errorf("settles = %d, want 1 with Check", ctl.Settles)
+	}
+}
+
+func TestApplyWithoutCheckSkipsServiceChecks(t *testing.T) {
+	ctl := &testutil.FakeController{}
+	sw := newSwitcher(t, ctl)
+	sw.Verify = func() error { return errors.New("no traffic") }
+	ctl.SettleErrs = []error{errors.New("service died")}
+
+	changed, err := sw.Apply([]byte("one"))
+	if err != nil || !changed {
+		t.Fatalf("Apply = %v, %v", changed, err)
+	}
+	if ctl.Settles != 0 {
+		t.Errorf("settles = %d, want 0 without Check", ctl.Settles)
 	}
 }
 
@@ -156,6 +176,27 @@ func TestApplyUnchangedDoesNotRestart(t *testing.T) {
 	}
 }
 
+func TestApplyCheckRechecksUnchangedConfig(t *testing.T) {
+	ctl := &testutil.FakeController{Active: true}
+	sw := newSwitcher(t, ctl)
+	if _, err := sw.Apply([]byte("one")); err != nil {
+		t.Fatal(err)
+	}
+	restarts := ctl.Restarts
+	sw.Check = true
+	sw.Verify = func() error { return nil }
+	changed, err := sw.Apply([]byte("one"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Error("the config did not change")
+	}
+	if ctl.Restarts != restarts+1 || ctl.Settles != 1 {
+		t.Errorf("checking an unchanged config must restart and settle: restarts=%d settles=%d", ctl.Restarts, ctl.Settles)
+	}
+}
+
 func TestApplyRejectedByXray(t *testing.T) {
 	ctl := &testutil.FakeController{}
 	sw := newSwitcher(t, ctl)
@@ -194,6 +235,7 @@ func TestApplyRollsBackWhenServiceFails(t *testing.T) {
 	restarts := ctl.Restarts
 
 	// The service dies after restarting with "three"; the rollback restart works.
+	sw.Check = true
 	ctl.SettleErrs = []error{errors.New("service xray is failed after the restart")}
 	_, err := sw.Apply([]byte("three"))
 	if err == nil || !strings.Contains(err.Error(), "failed") || !strings.Contains(err.Error(), "restored") {
@@ -216,6 +258,7 @@ func TestApplyRollbackWithoutPrev(t *testing.T) {
 	if _, err := sw.Apply([]byte("one")); err != nil {
 		t.Fatal(err)
 	}
+	sw.Check = true
 	ctl.SettleErrs = []error{errors.New("boom")}
 	if _, err := sw.Apply([]byte("two")); err == nil {
 		t.Fatal("expected an error")

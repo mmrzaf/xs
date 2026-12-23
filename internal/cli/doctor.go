@@ -46,9 +46,11 @@ func (a *app) cmdDoctor(args []string) error {
 	} else {
 		bad := 0
 		for _, name := range names {
-			if _, err := a.store.Load(name); err != nil {
+			if p, err := a.store.LoadProfile(name); err != nil {
 				report(false, "outbound %s: %v", name, err)
 				bad++
+			} else if p.ChainLen() > 1 {
+				report(true, "outbound %s: chain of %d outbounds", name, p.ChainLen())
 			}
 		}
 		report(bad == 0, "%d outbound(s) readable", len(names))

@@ -26,6 +26,7 @@ type FakeController struct {
 
 	Tested   []string // contents of the files passed to Test
 	Restarts int
+	Settles  int
 }
 
 func (f *FakeController) Test(path string) error {
@@ -43,6 +44,7 @@ func (f *FakeController) Restart() error {
 }
 
 func (f *FakeController) Settle() error {
+	f.Settles++
 	if len(f.SettleErrs) == 0 {
 		return nil
 	}

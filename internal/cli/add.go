@@ -29,7 +29,7 @@ func (a *app) cmdAdd(args []string) error {
 		return usagef("add: expected [name] <vless-link|file>")
 	}
 
-	ob, suggested, err := loadOutboundSource(source)
+	profile, suggested, err := loadProfileSource(source)
 	if err != nil {
 		return err
 	}
@@ -39,27 +39,32 @@ func (a *app) cmdAdd(args []string) error {
 	if !outbound.ValidName(name) {
 		return fmt.Errorf("cannot derive a valid name; pass one explicitly (letters, digits, '.', '_' and '-')")
 	}
-	if err := a.store.Save(name, ob, *force); err != nil {
+	if err := a.store.SaveProfile(name, profile, *force); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.out, "added %s\n", name)
 	return nil
 }
 
-// loadOutboundSource reads an outbound from a share link or a JSON file (a
-// complete Xray config or a bare outbound object). The second return value is
-// a suggested name.
-func loadOutboundSource(source string) (map[string]any, string, error) {
+// loadProfileSource reads a profile from a share link or a JSON file. A file
+// may be a chain profile, a complete Xray config, or a bare outbound. The
+// second return value is a suggested name.
+func loadProfileSource(source string) (outbound.Profile, string, error) {
 	if strings.Contains(source, "://") {
-		return link.Parse(source)
+		ob, name, err := link.Parse(source)
+		return outbound.Profile{Outbounds: []map[string]any{ob}}, name, err
 	}
 	doc, err := jsonx.ReadObject(expandHome(source))
 	if err != nil {
-		return nil, "", err
+		return outbound.Profile{}, "", err
+	}
+	name := outbound.SanitizeName(fileStem(source))
+	if p, ok := outbound.ProfileFromDoc(doc); ok {
+		return p, name, nil
 	}
 	ob, _, ok := outbound.Extract(doc)
 	if !ok {
-		return nil, "", fmt.Errorf("%s: no proxy outbound found", source)
+		return outbound.Profile{}, "", fmt.Errorf("%s: no proxy outbound found", source)
 	}
-	return ob, outbound.SanitizeName(fileStem(source)), nil
+	return outbound.Profile{Outbounds: []map[string]any{ob}}, name, nil
 }

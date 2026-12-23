@@ -14,9 +14,10 @@ import (
 
 // verifyService fetches the verify URL through the inbound of the freshly
 // generated config, so a config that starts but does not carry traffic is
-// caught. It is skipped when the config has no loopback HTTP or SOCKS inbound.
+// caught. It is skipped when --verify-url is empty or the config has no
+// loopback HTTP or SOCKS inbound.
 func (a *app) verifyService() error {
-	if !a.verify || a.verifyURL == "" {
+	if a.verifyURL == "" {
 		return nil
 	}
 	cfg, err := jsonx.ReadObject(a.store.ConfigPath())
