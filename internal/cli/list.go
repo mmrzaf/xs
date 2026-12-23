@@ -2,21 +2,17 @@ package cli
 
 import (
 	"cmp"
-	"flag"
+	"context"
+	"errors"
 	"fmt"
 	"text/tabwriter"
 
 	"xs/internal/outbound"
 )
 
-func (a *app) cmdList(args []string) error {
-	flags := flag.NewFlagSet("ls", flag.ContinueOnError)
-	pos, err := a.parse("ls", flags, args)
-	if err != nil {
+func (a *app) cmdList(_ context.Context, args []string) error {
+	if err := a.parseNone(newFlags("ls"), args); err != nil {
 		return err
-	}
-	if len(pos) > 0 {
-		return usagef("ls takes no arguments")
 	}
 	names, err := a.store.List()
 	if err != nil {
@@ -29,19 +25,29 @@ func (a *app) cmdList(args []string) error {
 	active := a.store.Active()
 	tw := tabwriter.NewWriter(a.out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "\tNAME\tPROTOCOL\tSERVER\tTRANSPORT")
+	var errs []error
 	for _, name := range names {
-		ob, err := a.store.Load(name)
+		profile, err := a.store.Load(name)
 		if err != nil {
-			fmt.Fprintf(a.errOut, "xs: %v\n", err)
+			errs = append(errs, err)
 			continue
 		}
-		info := outbound.Describe(ob)
-		mark := ""
-		if name == active {
-			mark = "*"
+		info := outbound.Describe(profile.Primary())
+		if len(profile.Outbounds) > 1 {
+			info.Transport += " +chain"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", mark, name,
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", activeMark(name, active), name,
 			cmp.Or(info.Protocol, "-"), cmp.Or(info.Server, "-"), info.Transport)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	return errors.Join(errs...)
+}
+
+func activeMark(name, active string) string {
+	if name == active {
+		return "*"
+	}
+	return ""
 }

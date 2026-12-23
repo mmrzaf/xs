@@ -8,7 +8,8 @@ import (
 func TestStripComments(t *testing.T) {
 	src := `{
   // line comment
-  "url": "http://example.com/a//b", /* block
+  # another "kind"
+  "url": "http://example.com/a//b#c", /* block
   comment */ "quote": "say \"//\" loudly",
   "n": 1 // trailing
 }`
@@ -16,7 +17,7 @@ func TestStripComments(t *testing.T) {
 	if err := Decode([]byte(src), &doc); err != nil {
 		t.Fatal(err)
 	}
-	if got := doc["url"]; got != "http://example.com/a//b" {
+	if got := doc["url"]; got != "http://example.com/a//b#c" {
 		t.Errorf("url = %v", got)
 	}
 	if got := doc["quote"]; got != `say "//" loudly` {

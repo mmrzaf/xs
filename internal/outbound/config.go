@@ -2,125 +2,143 @@ package outbound
 
 import (
 	"maps"
+	"slices"
 
 	"xs/internal/jsonx"
 )
 
-// Merge combines the base config with one outbound. The outbound is placed
-// first (Xray uses the first outbound as the default route) and any outbound
-// in the base that already carries Tag is dropped. The inputs are not
-// modified.
-func Merge(base, ob map[string]any) map[string]any {
-	cfg := make(map[string]any, len(base)+1)
-	for k, v := range base {
-		cfg[k] = v
+// IsConfig reports whether a JSON document is a complete Xray config rather
+// than a profile.
+func IsConfig(doc map[string]any) bool {
+	_, ok := doc["outbounds"]
+	return ok
+}
+
+// Merge combines the base config with a profile. The profile's outbounds come
+// first (Xray uses the first outbound as the default route) and replace any
+// outbound of the base that has the same tag. The inputs are not modified.
+func Merge(base map[string]any, p Profile) map[string]any {
+	merged := p.Tagged()
+	taken := map[string]bool{}
+	for _, ob := range merged {
+		taken[jsonx.Str(jsonx.At(ob, "tag"))] = true
 	}
-	outbounds := []any{WithTag(ob)}
-	if existing, ok := base["outbounds"].([]any); ok {
-		for _, o := range existing {
-			if m, ok := o.(map[string]any); ok && m["tag"] == Tag {
-				continue
-			}
-			outbounds = append(outbounds, o)
+	for _, ob := range Outbounds(base) {
+		if tag := jsonx.Str(jsonx.At(ob, "tag")); tag == "" || !taken[tag] {
+			merged = append(merged, ob)
 		}
 	}
-	cfg["outbounds"] = outbounds
+	cfg := maps.Clone(base)
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
+	cfg["outbounds"] = merged
 	return cfg
 }
 
-// findProxyOutbound locates the proxy outbound of a complete Xray config: the
-// one tagged Tag, otherwise the first outbound that is not a local protocol
-// such as freedom or blackhole. It also returns the outbound's index in the
-// "outbounds" array.
-func findProxyOutbound(cfg map[string]any) (map[string]any, int, bool) {
-	outbounds, _ := cfg["outbounds"].([]any)
+// Outbounds returns the outbounds of a config.
+func Outbounds(cfg map[string]any) []any {
+	list, _ := cfg["outbounds"].([]any)
+	return list
+}
+
+// UndefinedRoutes returns the outbound tags that routing rules of base send
+// traffic to although neither base nor the generated config defines them.
+func UndefinedRoutes(base map[string]any) []string {
+	defined := map[string]bool{Tag: true}
+	for _, ob := range Outbounds(base) {
+		defined[jsonx.Str(jsonx.At(ob, "tag"))] = true
+	}
+	var undefined []string
+	for tag := range routedTags(base) {
+		if !defined[tag] {
+			undefined = append(undefined, tag)
+		}
+	}
+	slices.Sort(undefined)
+	return undefined
+}
+
+func routedTags(cfg map[string]any) map[string]bool {
+	tags := map[string]bool{}
+	rules, _ := jsonx.At(cfg, "routing", "rules").([]any)
+	for _, rule := range rules {
+		if tag := jsonx.Str(jsonx.At(rule, "outboundTag")); tag != "" {
+			tags[tag] = true
+		}
+	}
+	return tags
+}
+
+// findProxy returns the index of the proxy outbound among the outbounds of a
+// complete config: the one tagged Tag, otherwise the first outbound that is
+// not a local protocol such as freedom or blackhole. It is -1 when there is
+// none.
+func findProxy(outbounds []any) int {
 	first := -1
 	for i, o := range outbounds {
-		m, ok := o.(map[string]any)
+		ob, ok := o.(map[string]any)
 		if !ok {
 			continue
 		}
-		if m["tag"] == Tag {
-			return m, i, true
+		if ob["tag"] == Tag {
+			return i
 		}
-		if first < 0 && !localProtocols[jsonx.Str(m["protocol"])] {
+		if first < 0 && !localProtocols[jsonx.Str(ob["protocol"])] {
 			first = i
 		}
 	}
-	if first >= 0 {
-		return outbounds[first].(map[string]any), first, true
-	}
-	return nil, -1, false
+	return first
 }
 
-// Extract returns the proxy outbound contained in a JSON document that is
-// either a complete Xray config or a bare outbound object. The index is -1
-// for a bare outbound.
-func Extract(doc map[string]any) (map[string]any, int, bool) {
-	if _, hasOutbounds := doc["outbounds"]; !hasOutbounds {
-		if _, ok := doc["protocol"]; ok {
-			return doc, -1, true
+// DeriveBase turns a complete config into the shared base config. It removes
+// the proxy outbound, and the outbounds that one dials through unless a routing
+// rule uses them too, because ReadProfile stores those with the profile.
+// Routing rules that pointed at the proxy outbound's tag are retargeted to
+// Tag; their number is returned. The input is not modified.
+func DeriveBase(cfg map[string]any) (base map[string]any, retargeted int) {
+	base = maps.Clone(cfg)
+	pool := Outbounds(cfg)
+	proxy := findProxy(pool)
+	if proxy < 0 {
+		return base, 0
+	}
+	ob := pool[proxy].(map[string]any)
+
+	drop := map[int]bool{proxy: true}
+	routed := routedTags(cfg)
+	support, _ := Single(ob).dialers(pool)
+	for _, i := range support {
+		drop[i] = !routed[jsonx.Str(jsonx.At(pool[i], "tag"))]
+	}
+	var rest []any
+	for i, o := range pool {
+		if !drop[i] {
+			rest = append(rest, o)
 		}
 	}
-	return findProxyOutbound(doc)
-}
-
-// DeriveBase turns a complete config into the shared base config: the proxy
-// outbound at index idx is removed, and routing rules that pointed at its tag
-// are retargeted to Tag. It returns the base and the number of rules that were
-// retargeted. The input config is not modified.
-func DeriveBase(cfg map[string]any, idx int) (map[string]any, int) {
-	base := make(map[string]any, len(cfg))
-	for k, v := range cfg {
-		base[k] = v
+	if len(rest) > 0 {
+		base["outbounds"] = rest
+	} else {
+		delete(base, "outbounds")
 	}
 
-	oldTag := ""
-	if outbounds, ok := cfg["outbounds"].([]any); ok && idx >= 0 && idx < len(outbounds) {
-		oldTag = jsonx.Str(jsonx.At(outbounds, idx, "tag"))
-		rest := make([]any, 0, len(outbounds)-1)
-		for i, o := range outbounds {
-			if i != idx {
-				rest = append(rest, o)
-			}
-		}
-		if len(rest) > 0 {
-			base["outbounds"] = rest
-		} else {
-			delete(base, "outbounds")
-		}
+	oldTag := jsonx.Str(ob["tag"])
+	if oldTag == "" || oldTag == Tag || !routed[oldTag] {
+		return base, 0
 	}
-
-	retargeted := 0
-	if oldTag == "" || oldTag == Tag {
-		return base, retargeted
-	}
-	rules, _ := jsonx.At(cfg, "routing", "rules").([]any)
-	if len(rules) == 0 {
-		return base, retargeted
-	}
-	newRules := make([]any, len(rules))
+	routing := maps.Clone(cfg["routing"].(map[string]any))
+	rules := slices.Clone(routing["rules"].([]any))
 	for i, r := range rules {
-		rule, ok := r.(map[string]any)
-		if !ok || rule["outboundTag"] != oldTag {
-			newRules[i] = r
+		if jsonx.Str(jsonx.At(r, "outboundTag")) != oldTag {
 			continue
 		}
-		clone := maps.Clone(rule)
-		clone["outboundTag"] = Tag
-		newRules[i] = clone
+		rule := maps.Clone(r.(map[string]any))
+		rule["outboundTag"] = Tag
+		rules[i] = rule
 		retargeted++
 	}
-	if retargeted == 0 {
-		return base, retargeted
-	}
-
-	routing, _ := cfg["routing"].(map[string]any)
-	routing = maps.Clone(routing)
-	if routing == nil {
-		routing = map[string]any{}
-	}
-	routing["rules"] = newRules
+	routing["rules"] = rules
 	base["routing"] = routing
 	return base, retargeted
 }

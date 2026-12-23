@@ -14,11 +14,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"xs/internal/jsonx"
 	"xs/internal/store"
 	"xs/internal/testutil"
+	"xs/internal/xray"
 )
 
 const testID = "11111111-2222-3333-4444-555555555555"
@@ -26,7 +28,7 @@ const testID = "11111111-2222-3333-4444-555555555555"
 func newTestApp(t *testing.T) (*app, *bytes.Buffer, *testutil.FakeController) {
 	t.Helper()
 	var out bytes.Buffer
-	ctl := &testutil.FakeController{Active: true}
+	ctl := &testutil.FakeController{}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -35,6 +37,7 @@ func newTestApp(t *testing.T) (*app, *bytes.Buffer, *testutil.FakeController) {
 		store:   store.Store{Dir: t.TempDir()},
 		ctl:     ctl,
 		binPath: func() (string, error) { return exe, nil },
+		in:      strings.NewReader(""),
 		out:     &out,
 		errOut:  &out,
 	}
@@ -72,6 +75,42 @@ func writeTestFile(t *testing.T, dir, name, content string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestAddChainAndUse(t *testing.T) {
+	app, out, _ := newTestApp(t)
+	dir := app.store.Dir
+	base := writeTestFile(t, dir, "base-source.json", sampleConfig("proxy", "base.example"))
+	app.mustRun(t, "import", base)
+
+	chain := writeTestFile(t, dir, "warp-chain.json", `{
+	  "chain": [
+	    {
+	      "tag": "exit",
+	      "protocol": "vless",
+	      "settings": {"vnext": [{"address": "exit.example", "port": 443, "users": [{"id": "u", "encryption": "none"}]}]},
+	      "streamSettings": {"network": "tcp", "sockopt": {"dialerProxy": "warp"}}
+	    },
+	    {"tag": "warp", "protocol": "masque", "settings": {"address": "warp.example", "port": 443}}
+	  ]
+	}`)
+	app.mustRun(t, "add", "warp-chain", chain)
+	app.mustRun(t, "use", "warp-chain")
+
+	if got := app.store.Active(); got != "warp-chain" {
+		t.Fatalf("Active = %q\n%s", got, out)
+	}
+	generated, err := jsonx.ReadObject(app.store.ConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.Expect(t, generated, "proxy", "outbounds", 0, "tag")
+	testutil.Expect(t, generated, "warp", "outbounds", 0, "streamSettings", "sockopt", "dialerProxy")
+	testutil.Expect(t, generated, "warp", "outbounds", 1, "tag")
+	testutil.Expect(t, generated, "direct", "outbounds", 2, "tag")
+	if got := generated["outbounds"].([]any); len(got) != 3 {
+		t.Fatalf("generated outbounds = %v", got)
+	}
 }
 
 func TestImportUseBack(t *testing.T) {
@@ -184,7 +223,7 @@ func TestImportEdgeCases(t *testing.T) {
 	noProxy := writeTestFile(t, dir, "plain.json", `{"outbounds": [{"tag": "direct", "protocol": "freedom"}]}`)
 
 	err := runErr(app, "import", good, broken, noProxy)
-	if err == nil || !strings.Contains(err.Error(), "1 file(s)") {
+	if err == nil || !strings.Contains(err.Error(), "1 file could not") {
 		t.Errorf("a broken file must make import fail, got %v", err)
 	}
 	if names, _ := app.store.List(); !reflect.DeepEqual(names, []string{"good"}) {
@@ -199,7 +238,7 @@ func TestImportEdgeCases(t *testing.T) {
 	if err := runErr(app, "import", good); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "0 outbound(s) imported") {
+	if !strings.Contains(out.String(), "imported 0 outbounds") {
 		t.Errorf("output:\n%s", out)
 	}
 }
@@ -243,8 +282,8 @@ func TestAddLinkAndFile(t *testing.T) {
 		t.Errorf("duplicate add error = %v", err)
 	}
 	app.mustRun(t, "add", "--force", "NL-1", "vless://"+testID+"@other.example.com:443")
-	ob, _ := app.store.Load("NL-1")
-	testutil.Expect(t, ob, "other.example.com", "settings", "vnext", 0, "address")
+	p, _ := app.store.Load("NL-1")
+	testutil.Expect(t, p.Primary(), "other.example.com", "settings", "vnext", 0, "address")
 
 	// Flags may follow the arguments.
 	app.mustRun(t, "add", "late", "vless://"+testID+"@late.example.com:443", "--force")
@@ -306,6 +345,34 @@ func TestUseErrors(t *testing.T) {
 	}
 }
 
+func TestUseCheck(t *testing.T) {
+	app, out, ctl := newTestApp(t)
+	if err := app.store.SaveBase(map[string]any{"inbounds": []any{}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if err := app.store.Save(name, testutil.Server(name+".example"), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	app.mustRun(t, "use", "a")
+	if ctl.Settles != 0 {
+		t.Errorf("a plain use must not wait for the service: settles = %d", ctl.Settles)
+	}
+	app.mustRun(t, "use", "--check", "b")
+	if ctl.Settles != 1 {
+		t.Errorf("use --check settles = %d, want 1", ctl.Settles)
+	}
+	app.mustRun(t, "back", "--check")
+	if ctl.Settles != 2 {
+		t.Errorf("back --check settles = %d, want 2", ctl.Settles)
+	}
+	if !strings.Contains(out.String(), "traffic was not checked") {
+		t.Errorf("a config without an inbound to check through must be reported:\n%s", out)
+	}
+}
+
 func readFile(t *testing.T, path string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -324,7 +391,7 @@ func TestUseFastest(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, address := range map[string]string{"good": "good.example", "dead": "broken", "hole": "blackhole"} {
-		if err := app.store.Save(name, testutil.VLESSOutbound(address), false); err != nil {
+		if err := app.store.Save(name, testutil.Server(address), false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -375,10 +442,10 @@ func TestProbeCommand(t *testing.T) {
 	if err := runErr(app, "probe"); err == nil || !strings.Contains(err.Error(), "no outbounds") {
 		t.Errorf("probe with an empty store: %v", err)
 	}
-	if err := app.store.Save("good", testutil.VLESSOutbound("good.example"), false); err != nil {
+	if err := app.store.Save("good", testutil.Server("good.example"), false); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.store.Save("dead", testutil.VLESSOutbound("broken"), false); err != nil {
+	if err := app.store.Save("dead", testutil.Server("broken"), false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -413,8 +480,7 @@ func TestStabilityDefaultsToSequential(t *testing.T) {
 		if err := flags.Parse(args); err != nil {
 			t.Fatal(err)
 		}
-		opts.stabilityDefaults(flags)
-		return opts
+		return opts.withDefaults(flags)
 	}
 
 	if opts := newOptions(t, "--stability"); opts.parallel != 1 {
@@ -433,7 +499,7 @@ func TestProbeStability(t *testing.T) {
 	t.Setenv(testutil.FakeXrayEnv, "1")
 	const size = 1 << 20
 	srv, uploaded := testutil.NewStabilityTarget(t, size)
-	if err := app.store.Save("good", testutil.VLESSOutbound("good.example"), false); err != nil {
+	if err := app.store.Save("good", testutil.Server("good.example"), false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -471,7 +537,7 @@ func TestProbeJSON(t *testing.T) {
 	app.errOut = &bytes.Buffer{}
 	t.Setenv(testutil.FakeXrayEnv, "1")
 	srv := testutil.NewTarget(t, http.StatusNoContent)
-	if err := app.store.Save("good", testutil.VLESSOutbound("good.example"), false); err != nil {
+	if err := app.store.Save("good", testutil.Server("good.example"), false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -491,7 +557,7 @@ func TestProbeJSON(t *testing.T) {
 		t.Fatalf("outbounds = %+v", report.Outbounds)
 	}
 	got := report.Outbounds[0]
-	if got.Name != "good" || !got.OK || got.State != "stable" || got.LatencyMS < 0 {
+	if got.Name != "good" || !got.OK || got.State != "reachable" || got.LatencyMS < 0 {
 		t.Errorf("outbound = %+v", got)
 	}
 }
@@ -501,13 +567,13 @@ func TestRemoveActive(t *testing.T) {
 	if err := app.store.SaveBase(map[string]any{"inbounds": []any{}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.store.Save("good", testutil.VLESSOutbound("good.example"), false); err != nil {
+	if err := app.store.Save("good", testutil.Server("good.example"), false); err != nil {
 		t.Fatal(err)
 	}
 	app.mustRun(t, "use", "good")
 
 	err := runErr(app, "rm", "good")
-	if err == nil || !strings.Contains(err.Error(), "refusing") {
+	if err == nil || !strings.Contains(err.Error(), "is in use") {
 		t.Errorf("rm active: %v", err)
 	}
 	if _, err := app.store.Load("good"); err != nil {
@@ -520,61 +586,132 @@ func TestRemoveActive(t *testing.T) {
 }
 
 func TestDoctor(t *testing.T) {
-	app, out, _ := newTestApp(t)
+	app, out, ctl := newTestApp(t)
+	doctor := func(want ...string) error {
+		t.Helper()
+		out.Reset()
+		err := runErr(app, "doctor")
+		for _, w := range want {
+			if !strings.Contains(out.String(), w) {
+				t.Errorf("doctor output lacks %q:\n%s", w, out)
+			}
+		}
+		return err
+	}
+	if err := doctor("[FAIL] base.json", "no outbounds yet"); err == nil {
+		t.Error("a missing base.json must fail")
+	}
+
 	if err := app.store.SaveBase(map[string]any{"inbounds": []any{}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.store.Save("good", testutil.VLESSOutbound("good.example"), false); err != nil {
+	if err := app.store.Save("good", testutil.Server("good.example"), false); err != nil {
 		t.Fatal(err)
 	}
-	app.mustRun(t, "doctor")
-	for _, want := range []string{"base.json parsed", "1 outbound(s) readable", "xray binary", "service is active"} {
-		if !strings.Contains(out.String(), want) {
-			t.Errorf("doctor output lacks %q:\n%s", want, out)
-		}
+	app.mustRun(t, "use", "good")
+	ctl.Command = "/opt/xray run -c " + app.store.ConfigPath()
+	err := doctor("base.json is readable", "1 outbound readable", "xray binary", "active outbound good", "the service is active")
+	if err != nil || strings.Contains(out.String(), "warn") {
+		t.Errorf("a healthy installation: %v\n%s", err, out)
+	}
+
+	// The unit may reach the same file through a link.
+	link := filepath.Join(t.TempDir(), "xray")
+	if err := os.Symlink(app.store.Dir, link); err != nil {
+		t.Fatal(err)
+	}
+	ctl.Command = "/opt/xray run -c " + filepath.Join(link, "config.json")
+	if err := doctor(); err != nil || strings.Contains(out.String(), "warn") {
+		t.Errorf("a unit that names the config through a link: %v\n%s", err, out)
+	}
+
+	// Things that work but deserve a look.
+	if err := app.store.SaveBase(map[string]any{
+		"routing": map[string]any{"rules": []any{map[string]any{"outboundTag": "blok"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(app.store.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(app.store.BasePath(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctl.Down = true
+	if err := doctor(`rule for "blok"`, "chmod 600", "apply it with: xs use good", "the service is inactive"); err != nil {
+		t.Errorf("warnings must not fail: %v", err)
+	}
+
+	// Things that do not work.
+	hop := testutil.Server("far.example")
+	hop.Primary()["proxySettings"] = map[string]any{"tag": "gone"}
+	if err := app.store.Save("far", hop, false); err != nil {
+		t.Fatal(err)
+	}
+	ctl.Command = "/opt/xray run -c /etc/xray/other.json"
+	if err := doctor(`far dials through "gone"`, "switching may have no effect"); err == nil || !strings.Contains(err.Error(), "1 check failed") {
+		t.Errorf("doctor = %v\n%s", err, out)
 	}
 }
 
-func TestVerifyService(t *testing.T) {
-	app, _, _ := newTestApp(t)
-	writeProxyConfig := func(t *testing.T, backend *httptest.Server) {
-		t.Helper()
-		_, port, err := net.SplitHostPort(strings.TrimPrefix(backend.URL, "http://"))
-		if err != nil {
-			t.Fatal(err)
+func TestVerify(t *testing.T) {
+	app, out, _ := newTestApp(t)
+	var requests, failures atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if failures.Add(-1) >= 0 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
 		}
-		data, err := jsonx.Encode(map[string]any{
-			"inbounds": []any{map[string]any{
-				"protocol": "http", "listen": "127.0.0.1", "port": port,
-			}},
-			"outbounds": []any{},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(app.store.ConfigPath(), data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	app.verify = true
-	app.verifyURL = "http://example.com/"
-
-	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	defer ok.Close()
-	writeProxyConfig(t, ok)
-	if err := app.verifyService(); err != nil {
-		t.Errorf("verify through a working proxy: %v", err)
+	defer proxy.Close()
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(proxy.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	writeTestFile(t, app.store.Dir, "config.json",
+		fmt.Sprintf(`{"inbounds": [{"protocol": "http", "listen": "127.0.0.1", "port": %s}]}`, port))
 
-	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-	}))
-	defer broken.Close()
-	writeProxyConfig(t, broken)
-	if err := app.verifyService(); err == nil || !strings.Contains(err.Error(), "HTTP 502") {
-		t.Errorf("verify through a broken proxy: %v", err)
+	for _, c := range []struct {
+		failures, requests int32
+		want               string
+	}{{0, 1, ""}, {1, 2, ""}, {2, 2, "HTTP 502"}} {
+		failures.Store(c.failures)
+		requests.Store(0)
+		err := app.verify(context.Background(), "http://example.com/")
+		if (err == nil) != (c.want == "") || (err != nil && err.Error() != c.want) {
+			t.Errorf("%d failures: verify = %v, want %q", c.failures, err, c.want)
+		}
+		if got := requests.Load(); got != c.requests {
+			t.Errorf("%d failures: %d requests, want %d", c.failures, got, c.requests)
+		}
+	}
+	if out.Len() > 0 {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestLocalProxy(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"protocol": "http", "port": 1080}`:                                                      "http://127.0.0.1:1080",
+		`{"protocol": "socks", "listen": "0.0.0.0", "port": "1080"}`:                              "socks5://127.0.0.1:1080",
+		`{"protocol": "mixed", "listen": "::1", "port": 1080}`:                                    "socks5://[::1]:1080",
+		`{"protocol": "socks", "listen": "192.0.2.1", "port": 1080}`:                              "",
+		`{"protocol": "vless", "listen": "127.0.0.1", "port": 1080}`:                              "",
+		`{"protocol": "http", "port": 1, "settings": {"accounts": [{"user": "u", "pass": "p"}]}}`: "http://u:p@127.0.0.1:1",
+	} {
+		var cfg map[string]any
+		if err := jsonx.Decode([]byte(`{"inbounds": [`+in+`]}`), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		if proxy := localProxy(cfg); proxy != nil {
+			got = proxy.String()
+		}
+		if got != want {
+			t.Errorf("localProxy(%s) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -583,51 +720,55 @@ func TestPartialNames(t *testing.T) {
 	if err := app.store.SaveBase(map[string]any{"inbounds": []any{}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"germany-vmess", "zardasht-155-xhttp", "zardasht-155-reality"} {
-		if err := app.store.Save(name, testutil.VLESSOutbound(name+".example"), false); err != nil {
+	for _, name := range []string{"amber-ws", "harbor-42-xhttp", "harbor-42-reality"} {
+		if err := app.store.Save(name, testutil.Server(name+".example"), false); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	app.mustRun(t, "use", "155-xhttp")
-	if got := app.store.Active(); got != "zardasht-155-xhttp" {
+	app.mustRun(t, "use", "42-xhttp")
+	if got := app.store.Active(); got != "harbor-42-xhttp" {
 		t.Errorf("Active = %q after a partial use", got)
 	}
-	if !strings.Contains(out.String(), "now using zardasht-155-xhttp") {
+	if !strings.Contains(out.String(), "now using harbor-42-xhttp") {
 		t.Errorf("output:\n%s", out)
 	}
 
-	err := runErr(app, "use", "155")
+	err := runErr(app, "use", "42")
 	if err == nil || !strings.Contains(err.Error(), "matches more than one outbound") ||
-		!strings.Contains(err.Error(), "zardasht-155-reality") || !strings.Contains(err.Error(), "zardasht-155-xhttp") {
+		!strings.Contains(err.Error(), "harbor-42-reality") || !strings.Contains(err.Error(), "harbor-42-xhttp") {
 		t.Errorf("ambiguous use error = %v", err)
 	}
-	if got := app.store.Active(); got != "zardasht-155-xhttp" {
+	if got := app.store.Active(); got != "harbor-42-xhttp" {
 		t.Errorf("Active = %q after an ambiguous use", got)
 	}
 
 	t.Setenv(testutil.FakeXrayEnv, "1")
 	srv := testutil.NewTarget(t, http.StatusNoContent)
 	out.Reset()
-	app.mustRun(t, "probe", "--url", srv.URL, "155-xhttp")
-	if rows := tableRows(out.String(), "zardasht-155-xhttp"); rows != 1 {
+	app.mustRun(t, "probe", "--url", srv.URL, "42-xhttp")
+	if rows := tableRows(out.String(), "harbor-42-xhttp"); rows != 1 {
 		t.Errorf("probe row count = %d, want 1:\n%s", rows, out)
 	}
-	if rows := tableRows(out.String(), "zardasht-155-reality"); rows != 0 {
+	if rows := tableRows(out.String(), "harbor-42-reality"); rows != 0 {
 		t.Errorf("the unselected outbound must not be probed:\n%s", out)
 	}
-	if err := runErr(app, "probe", "--url", srv.URL, "155"); err == nil || !strings.Contains(err.Error(), "matches more than one") {
+	if err := runErr(app, "probe", "--url", srv.URL, "42"); err == nil || !strings.Contains(err.Error(), "matches more than one") {
 		t.Errorf("ambiguous probe error = %v", err)
 	}
 
-	app.mustRun(t, "rm", "germany")
-	if names, _ := app.store.List(); !reflect.DeepEqual(names, []string{"zardasht-155-reality", "zardasht-155-xhttp"}) {
+	// rm deletes for good, so it wants the whole name.
+	if err := runErr(app, "rm", "amber"); err == nil || !strings.Contains(err.Error(), "xs rm amber-ws") {
+		t.Errorf("abbreviated rm error = %v", err)
+	}
+	app.mustRun(t, "rm", "Amber-WS")
+	if names, _ := app.store.List(); !reflect.DeepEqual(names, []string{"harbor-42-reality", "harbor-42-xhttp"}) {
 		t.Errorf("outbounds = %v", names)
 	}
-	if !strings.Contains(out.String(), "removed germany-vmess") {
+	if !strings.Contains(out.String(), "removed amber-ws") {
 		t.Errorf("output:\n%s", out)
 	}
-	if err := runErr(app, "rm", "zardasht"); err == nil || !strings.Contains(err.Error(), "matches more than one") {
+	if err := runErr(app, "rm", "harbor"); err == nil || !strings.Contains(err.Error(), "matches more than one") {
 		t.Errorf("ambiguous rm error = %v", err)
 	}
 	if names, _ := app.store.List(); len(names) != 2 {
@@ -654,19 +795,32 @@ func TestRunExitCodes(t *testing.T) {
 		{[]string{"--dir", dir, "use", "ghost"}, 1},
 		{[]string{"--dir", dir, "add", "-h"}, 0},
 		{[]string{"--dir", dir, "add", "--bogus"}, 2},
-		{[]string{"--verify-url", "ftp://x", "--dir", dir, "ls"}, 2},
-		{[]string{"--settle", "0s", "--dir", dir, "ls"}, 2},
+		{[]string{"help", "use"}, 0},
+		{[]string{"help", "nope"}, 2},
+		{[]string{"--dir", dir, "back", "--check", "--verify-url", "ftp://x"}, 2},
+		{[]string{"--dir", dir, "back", "--check", "--settle", "0s"}, 2},
+		{[]string{"--dir", dir, "back", "--settle", "1s"}, 2},
+		{[]string{"--dir", dir, "use", "--stability", "x"}, 2},
+		{[]string{"--dir", dir, "probe", "--baseline"}, 2},
+		{[]string{"--dir", dir, "probe", "--parallel", "0"}, 2},
 	}
 	for _, c := range cases {
 		stdout.Reset()
 		stderr.Reset()
-		if got := Main(context.Background(), c.args, &stdout, &stderr); got != c.want {
+		if got := Main(context.Background(), c.args, strings.NewReader(""), &stdout, &stderr); got != c.want {
 			t.Errorf("Main(%v) = %d, want %d\nstdout: %s\nstderr: %s", c.args, got, c.want, &stdout, &stderr)
 		}
 	}
 
+	// A wrong invocation is answered with the usage of that command.
+	stderr.Reset()
+	Main(context.Background(), []string{"--dir", dir, "rm"}, strings.NewReader(""), &stdout, &stderr)
+	if !strings.Contains(stderr.String(), "usage: xs rm [--force] <name>...") {
+		t.Errorf("stderr = %q", stderr.String())
+	}
+
 	stdout.Reset()
-	Main(context.Background(), []string{"version"}, &stdout, &stderr)
+	Main(context.Background(), []string{"version"}, strings.NewReader(""), &stdout, &stderr)
 	if !strings.HasPrefix(stdout.String(), "xs ") {
 		t.Errorf("version output = %q", stdout.String())
 	}
@@ -684,5 +838,160 @@ func TestExpandHome(t *testing.T) {
 		if got := expandHome(in); got != want {
 			t.Errorf("expandHome(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// A second outbound must not be chosen from the half of the results that an
+// interrupted probe had collected.
+func TestUseFastestInterrupted(t *testing.T) {
+	app, _, ctl := newTestApp(t)
+	t.Setenv(testutil.FakeXrayEnv, "1")
+	ctx, cancel := context.WithCancel(context.Background())
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+		if requests.Add(1) == 2 {
+			cancel()
+		}
+	}))
+	defer srv.Close()
+	if err := app.store.SaveBase(map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		if err := app.store.Save(name, testutil.Server(name+".example"), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := app.Run(ctx, "use", []string{"--fastest", "--attempts", "1", "--parallel", "1", "--url", srv.URL})
+	if got := app.exitCode(err); got != exitInterrupted {
+		t.Errorf("exit code = %d for %v", got, err)
+	}
+	if _, err := os.Stat(app.store.ConfigPath()); err == nil || ctl.Restarts != 0 {
+		t.Errorf("an interrupted probe switched the config (%d restarts)", ctl.Restarts)
+	}
+}
+
+func TestUseFastestStaysOnNoise(t *testing.T) {
+	app, out, ctl := newTestApp(t)
+	t.Setenv(testutil.FakeXrayEnv, "1")
+	srv := testutil.NewTarget(t, http.StatusNoContent)
+	if err := app.store.SaveBase(map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		if err := app.store.Save(name, testutil.Server(name+".example"), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	app.mustRun(t, "use", "b")
+	// Three local tunnels differ by well under the margin, in any order.
+	for range 3 {
+		app.mustRun(t, "use", "--fastest", "--url", srv.URL)
+	}
+	if got := app.store.Active(); got != "b" || ctl.Restarts != 1 {
+		t.Errorf("Active = %q after %d restarts, want to stay with b\n%s", got, ctl.Restarts, out)
+	}
+}
+
+func TestProbeKeepsGoingPastBrokenProfiles(t *testing.T) {
+	app, out, _ := newTestApp(t)
+	t.Setenv(testutil.FakeXrayEnv, "1")
+	srv := testutil.NewTarget(t, http.StatusNoContent)
+	for _, name := range []string{"good", "bad"} {
+		if err := app.store.Save(name, testutil.Server(name+".example"), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestFile(t, filepath.Join(app.store.Dir, "outbounds"), "bad.json", `{"protocol": `)
+	app.mustRun(t, "probe", "--url", srv.URL)
+	if tableRows(out.String(), "good") != 1 || tableRows(out.String(), "bad") != 1 {
+		t.Errorf("output:\n%s", out)
+	}
+	out.Reset()
+	if err := runErr(app, "ls"); err == nil || !strings.Contains(out.String(), "good.example:443") {
+		t.Errorf("ls = %v, want the readable outbound and an error\n%s", err, out)
+	}
+}
+
+func TestAddFromStandardInput(t *testing.T) {
+	app, out, _ := newTestApp(t)
+	app.in = strings.NewReader("vless://" + testID + "@in.example.com:443?security=tls&novel=1#From Stdin\n")
+	app.mustRun(t, "add", "-")
+	if !strings.Contains(out.String(), "added From-Stdin") || !strings.Contains(out.String(), "ignored them: novel") {
+		t.Errorf("output:\n%s", out)
+	}
+	app.in = strings.NewReader(sampleConfig("proxy", "json.example"))
+	app.mustRun(t, "add", "from-json", "-")
+
+	app.in = strings.NewReader("hello")
+	if err := runErr(app, "add", "x", "-"); err == nil || !strings.Contains(err.Error(), "neither a share link nor") {
+		t.Errorf("add of plain text: %v", err)
+	}
+	app.in = strings.NewReader(sampleConfig("proxy", "json.example"))
+	if err := runErr(app, "add", "-"); err == nil || !strings.Contains(err.Error(), "valid name") {
+		t.Errorf("JSON from standard input has no name to derive: %v", err)
+	}
+}
+
+func TestAddChecksWithXray(t *testing.T) {
+	app, out, ctl := newTestApp(t)
+	link := "vless://" + testID + "@a.example.com:443#a"
+	ctl.TestErr = errors.New("xray rejected the config: no TLS")
+	if err := runErr(app, "add", link); !errors.Is(err, ctl.TestErr) {
+		t.Errorf("add = %v", err)
+	}
+	if names, _ := app.store.List(); len(names) != 0 {
+		t.Errorf("a rejected outbound was stored: %v", names)
+	}
+	ctl.TestErr = xray.ErrNoBinary
+	app.mustRun(t, "add", link)
+	if !strings.Contains(out.String(), "a was not checked") {
+		t.Errorf("output:\n%s", out)
+	}
+
+	// Replacing the outbound in use does not change the running config.
+	ctl.TestErr = nil
+	if err := app.store.SaveBase(map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	app.mustRun(t, "use", "a")
+	app.mustRun(t, "add", "--force", "a", "vless://"+testID+"@b.example.com:443")
+	if !strings.Contains(out.String(), "run 'xs use a' to apply") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestImportKeepsTheFirstHop(t *testing.T) {
+	app, _, _ := newTestApp(t)
+	config := writeTestFile(t, app.store.Dir, "far.json", `{"outbounds": [
+		{"tag": "exit", "protocol": "vless", "settings": {"address": "exit.example", "port": 443},
+		 "streamSettings": {"sockopt": {"dialerProxy": "hop"}}},
+		{"tag": "hop", "protocol": "masque", "settings": {"address": "hop.example", "port": 443}},
+		{"tag": "direct", "protocol": "freedom"}]}`)
+	app.mustRun(t, "import", config)
+	app.mustRun(t, "use", "far")
+	cfg, err := jsonx.ReadObject(app.store.ConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, tag := range []string{"proxy", "hop", "direct"} {
+		testutil.Expect(t, cfg, tag, "outbounds", i, "tag")
+	}
+}
+
+func TestBackToTheSameConfig(t *testing.T) {
+	app, out, ctl := newTestApp(t)
+	if err := app.store.SaveBase(map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.store.Save("a", testutil.Server("a.example"), false); err != nil {
+		t.Fatal(err)
+	}
+	app.mustRun(t, "use", "a")
+	writeTestFile(t, app.store.Dir, "config.json.prev", readFile(t, app.store.ConfigPath()))
+	app.mustRun(t, "back")
+	if ctl.Restarts != 1 || !strings.Contains(out.String(), "same as the current one") {
+		t.Errorf("%d restarts, output:\n%s", ctl.Restarts, out)
 	}
 }

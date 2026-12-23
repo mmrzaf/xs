@@ -1,6 +1,7 @@
 package link
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -12,11 +13,14 @@ const testID = "11111111-2222-3333-4444-555555555555"
 
 func mustParse(t *testing.T, link string) (map[string]any, string) {
 	t.Helper()
-	ob, name, err := Parse(link)
+	parsed, err := Parse(link)
 	if err != nil {
 		t.Fatalf("Parse(%q): %v", link, err)
 	}
-	return ob, name
+	if len(parsed.Unknown) > 0 {
+		t.Errorf("Parse(%q) does not know %v", link, parsed.Unknown)
+	}
+	return parsed.Outbound, parsed.Name
 }
 
 func TestParseVLESSReality(t *testing.T) {
@@ -62,7 +66,7 @@ func TestParseVLESSWebSocketTLS(t *testing.T) {
 	}
 	testutil.Expect(t, ob, "ws", "streamSettings", "network")
 	testutil.Expect(t, ob, "/ws?ed=2048", "streamSettings", "wsSettings", "path")
-	testutil.Expect(t, ob, "ws.example.com", "streamSettings", "wsSettings", "headers", "Host")
+	testutil.Expect(t, ob, "ws.example.com", "streamSettings", "wsSettings", "host")
 	testutil.Expect(t, ob, "tls", "streamSettings", "security")
 	// No sni given: the host header is used.
 	testutil.Expect(t, ob, "ws.example.com", "streamSettings", "tlsSettings", "serverName")
@@ -160,7 +164,7 @@ func TestParseLinkErrors(t *testing.T) {
 		link string
 		want string
 	}{
-		{"example.com", "not a share link"},
+		{"example.com", "unsupported link scheme"},
 		{"trojan://pw@example.com:443", "unsupported link scheme"},
 		{"vless://example.com:443", "missing user id"},
 		{"vless://@example.com:443", "empty user id"},
@@ -172,11 +176,28 @@ func TestParseLinkErrors(t *testing.T) {
 		{"vless://" + testID + "@example.com:443?type=kcp", "unsupported transport"},
 		{"vless://" + testID + "@example.com:443?security=xtls", "unsupported security"},
 		{"vless://" + testID + "@example.com:443?type=xhttp&extra=notjson", "extra"},
+		{"vless://" + testID + "@example.com:443?fm=[]", "fm"},
 	}
 	for _, tt := range tests {
-		_, _, err := Parse(tt.link)
+		_, err := Parse(tt.link)
 		if err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("Parse(%q) error = %v, want it to contain %q", tt.link, err, tt.want)
 		}
+	}
+}
+
+func TestParseVLESSTLSVerification(t *testing.T) {
+	ob, _ := mustParse(t, "vless://"+testID+"@example.com:443?security=tls&ech=ECH&pcs=PIN&vcn=cert.example.com"+
+		"&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%7D%5D%7D")
+	testutil.Expect(t, ob, "ECH", "streamSettings", "tlsSettings", "echConfigList")
+	testutil.Expect(t, ob, "PIN", "streamSettings", "tlsSettings", "pinnedPeerCertSha256")
+	testutil.Expect(t, ob, "cert.example.com", "streamSettings", "tlsSettings", "verifyPeerCertByName")
+	testutil.Expect(t, ob, "fragment", "streamSettings", "finalmask", "tcp", 0, "type")
+}
+
+func TestParseReportsUnknownParameters(t *testing.T) {
+	parsed, err := Parse("vless://" + testID + "@example.com:443?type=tcp&zeta=1&Alpha=2&headerType=none")
+	if err != nil || !reflect.DeepEqual(parsed.Unknown, []string{"alpha", "zeta"}) {
+		t.Errorf("Unknown = %v, %v", parsed.Unknown, err)
 	}
 }

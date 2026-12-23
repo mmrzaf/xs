@@ -1,79 +1,81 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 
-	"xs/internal/jsonx"
-	"xs/internal/outbound"
 	"xs/internal/probe"
 )
 
 func (a *app) cmdUse(ctx context.Context, args []string) error {
-	var opts probeOptions
-	flags := flag.NewFlagSet("use", flag.ContinueOnError)
-	fastestFlag := flags.Bool("fastest", false, "probe the outbounds and switch to the fastest reachable one")
-	opts.register(flags)
-	pos, err := a.parse("use <name>\n       xs use --fastest [--url URL] [--timeout D] [--parallel N] [--stability] [name...]", flags, args)
+	var probing probeOptions
+	var check checkOptions
+	flags := newFlags("use")
+	fastest := flags.Bool("fastest", false, "probe the outbounds and switch when one is clearly faster than the active one")
+	probing.register(flags)
+	check.register(flags)
+	pos, err := a.parse(flags, args)
 	if err != nil {
 		return err
 	}
-	opts.stabilityDefaults(flags)
-	if opts.baseline {
-		return usagef("--baseline is only supported by xs probe")
+	if err := check.validate(flags); err != nil {
+		return err
 	}
 
-	var name string
-	if *fastestFlag {
-		stability, err := opts.stabilitySettings()
-		if err != nil {
+	var name, unchanged string
+	if *fastest {
+		if name, unchanged, err = a.fastest(ctx, pos, probing.withDefaults(flags)); err != nil {
 			return err
 		}
-		results, err := a.probeNames(ctx, pos, opts, stability)
-		if err != nil {
-			return err
-		}
-		a.printResults(results)
-		best, ok := probe.Fastest(results)
-		if !ok {
-			return errors.New("no outbound is reachable; the config was not changed")
-		}
-		name = best.Name
 	} else {
-		if len(pos) != 1 {
-			return usagef("use: expected exactly one outbound name (or --fastest)")
+		group := newFlags("probe")
+		new(probeOptions).register(group)
+		if given := givenOf(flags, group); given != "" {
+			return usagef("--%s only applies with --fastest", given)
 		}
-		name, err = a.store.Resolve(pos[0])
-		if err != nil {
+		if len(pos) != 1 {
+			return usagef("expected exactly one outbound name (or --fastest)")
+		}
+		if name, err = a.store.Resolve(pos[0]); err != nil {
 			return err
 		}
 	}
-	return a.switchTo(name)
-}
 
-func (a *app) switchTo(name string) error {
-	ob, err := a.store.Load(name)
+	restarted, err := a.newSwitcher(check).Apply(ctx, func() ([]byte, error) { return a.store.Generate(name) })
 	if err != nil {
 		return err
 	}
-	base, err := a.store.LoadBase()
-	if err != nil {
-		return err
-	}
-	data, err := jsonx.Encode(outbound.Merge(base, ob))
-	if err != nil {
-		return err
-	}
-	changed, err := a.newSwitcher().Apply(data)
-	if err != nil {
-		return err
-	}
-	if changed {
+	if restarted {
 		fmt.Fprintf(a.out, "now using %s\n", name)
 	} else {
-		fmt.Fprintf(a.out, "already using %s\n", name)
+		fmt.Fprintln(a.out, cmp.Or(unchanged, "already using "+name))
 	}
 	return nil
+}
+
+// fastest probes the named outbounds, or all of them, and returns the one to
+// use. That is the active one unless another is clearly better; the second
+// value then explains why nothing changes.
+func (a *app) fastest(ctx context.Context, names []string, opts probeOptions) (name, unchanged string, err error) {
+	results, err := a.probe(ctx, names, opts, true)
+	if err != nil {
+		return "", "", err
+	}
+	if ctx.Err() != nil {
+		return "", "", fmt.Errorf("%w; the config was not changed", ctx.Err())
+	}
+	a.printResults(results)
+	best, ok := probe.Fastest(results)
+	if !ok {
+		return "", "", errors.New("no outbound is reachable; the config was not changed")
+	}
+	active := a.store.Active()
+	for _, r := range results {
+		if r.Name == active && best.Name != active && !probe.WorthSwitching(r, best) {
+			return active, fmt.Sprintf("staying with %s: %s is not clearly faster", active, best.Name), nil
+		}
+	}
+	return best.Name, "", nil
 }

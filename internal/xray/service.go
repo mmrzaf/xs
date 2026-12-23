@@ -2,7 +2,6 @@
 package xray
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -11,19 +10,20 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
-// settleWindow is how long the service must stay active after a restart for
-// the restart to count as successful.
-const settleWindow = 5 * time.Second
+// ErrNoBinary means there is no xray binary to run.
+var ErrNoBinary = errors.New("xray binary not found; use --xray-bin or set XS_XRAY_BIN")
+
+// commandTimeout bounds one run of xray -test or systemctl.
+const commandTimeout = 30 * time.Second
 
 // Service runs the xray binary and the systemd user unit that hosts it.
 type Service struct {
-	unit     string        // systemd user unit name
-	binPath  string        // explicit binary path, may be empty
-	resolved string        // binary path after the first lookup
-	settle   time.Duration // replaces settleWindow when non-zero
+	unit    string // systemd user unit name
+	binPath string // explicit binary path, may be empty
 }
 
 // New returns a Service for the given systemd user unit and xray binary. An
@@ -32,35 +32,24 @@ func New(unit, binPath string) *Service {
 	return &Service{unit: unit, binPath: binPath}
 }
 
-// SetSettle changes how long a restart must stay active. Non-positive values
-// keep the default.
-func (s *Service) SetSettle(d time.Duration) {
-	if d > 0 {
-		s.settle = d
-	}
+// Status is what systemd knows about the unit.
+type Status struct {
+	State   string    // ActiveState, or the error when systemd cannot be asked
+	Started time.Time // when the running process started, zero when unknown
+	Command string    // the ExecStart command, empty when the unit is missing
 }
 
-// Bin returns the path of the xray binary.
-func (s *Service) Bin() (string, error) {
-	if s.resolved != "" {
-		return s.resolved, nil
-	}
-	path, err := findXray(s.binPath)
-	if err != nil {
-		return "", err
-	}
-	s.resolved = path
-	return path, nil
-}
+// Active reports whether the service is running.
+func (s Status) Active() bool { return s.State == "active" }
 
-// findXray resolves the xray binary: the explicit path, then PATH, then
+// Bin returns the path of the xray binary: the explicit path, then PATH, then
 // ~/.local/bin/xray (PATH is minimal when xs runs from a systemd timer).
-func findXray(explicit string) (string, error) {
-	if explicit != "" {
-		if _, err := os.Stat(explicit); err != nil {
+func (s *Service) Bin() (string, error) {
+	if s.binPath != "" {
+		if _, err := os.Stat(s.binPath); err != nil {
 			return "", fmt.Errorf("xray binary: %w", err)
 		}
-		return explicit, nil
+		return s.binPath, nil
 	}
 	if path, err := exec.LookPath("xray"); err == nil {
 		return path, nil
@@ -71,88 +60,120 @@ func findXray(explicit string) (string, error) {
 			return path, nil
 		}
 	}
-	return "", errors.New("xray binary not found; use --xray-bin or set XS_XRAY_BIN")
+	return "", ErrNoBinary
 }
 
 // Test runs `xray run -test` on a config file.
-func (s *Service) Test(configPath string) error {
+func (s *Service) Test(ctx context.Context, configPath string) error {
 	bin, err := s.Bin()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "run", "-test", "-c", configPath).CombinedOutput()
-	if err != nil {
-		if msg := tail(string(out), 8); msg != "" {
-			return fmt.Errorf("xray rejected the config: %s", msg)
-		}
-		return fmt.Errorf("xray rejected the config: %w", err)
+	out, err := command(ctx, bin, "run", "-test", "-c", configPath).CombinedOutput()
+	switch {
+	case err == nil:
+		return nil
+	case ctx.Err() != nil:
+		return fmt.Errorf("checking the config with xray: %w", ctx.Err())
+	default:
+		return fmt.Errorf("xray rejected the config: %s", cmp.Or(StartError(string(out)), err.Error()))
 	}
-	return nil
 }
 
 // Restart restarts the systemd user unit.
-func (s *Service) Restart() error {
-	out, err := s.systemctl("restart", s.unit)
-	if err != nil {
+func (s *Service) Restart(ctx context.Context) error {
+	// Systemd refuses to start a unit that was started too often, which is the
+	// state a config that crashes leaves behind. Clearing the count lets the
+	// config that replaces it start. A unit that is not loaded has no count, so
+	// a failure here means nothing; the restart reports what is wrong.
+	_, _ = systemctl(ctx, "reset-failed", s.unit)
+	if out, err := systemctl(ctx, "restart", s.unit); err != nil {
 		return fmt.Errorf("systemctl --user restart %s failed: %s", s.unit, cmp.Or(out, err.Error()))
 	}
 	return nil
 }
 
-// Settle polls the unit for settleWindow and fails as soon as it is not active.
-func (s *Service) Settle() error {
-	window := settleWindow
-	if s.settle > 0 {
-		window = s.settle
-	}
+// Settle watches the unit for the given time and fails as soon as its process
+// is gone. A process that systemd has already replaced counts as gone, so a
+// crash between two looks is not missed.
+func (s *Service) Settle(ctx context.Context, window time.Duration) error {
+	first := s.Status(ctx)
 	deadline := time.Now().Add(window)
-	for {
-		if state := s.state(); state != "active" {
-			return fmt.Errorf("service %s is %s after the restart%s", s.unit, state, s.logTail())
-		}
-		if !time.Now().Before(deadline) {
+	for status := first; ; status = s.Status(ctx) {
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case !status.Active():
+			return fmt.Errorf("service %s did not stay up (%s)%s", s.unit, status.State, s.crashReason(ctx))
+		case !status.Started.Equal(first.Started):
+			return fmt.Errorf("service %s did not stay up (crashed)%s", s.unit, s.crashReason(ctx))
+		case !time.Now().Before(deadline):
 			return nil
 		}
-		time.Sleep(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
 }
 
-// IsActive reports whether the unit is active.
-func (s *Service) IsActive() bool { return s.state() == "active" }
-
-func (s *Service) state() string {
-	out, _ := s.systemctl("is-active", s.unit)
-	return cmp.Or(out, "unknown")
+// Status asks systemd about the unit.
+func (s *Service) Status(ctx context.Context) Status {
+	out, err := systemctl(ctx, "show", "--timestamp=us+utc",
+		"--property=LoadState,ActiveState,ExecMainStartTimestamp,ExecStart", s.unit)
+	if err != nil {
+		return Status{State: cmp.Or(out, err.Error())}
+	}
+	properties := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		properties[key] = value
+	}
+	if properties["LoadState"] == "not-found" {
+		return Status{State: "not installed"}
+	}
+	status := Status{State: cmp.Or(properties["ActiveState"], "unknown"), Command: properties["ExecStart"]}
+	if _, argv, ok := strings.Cut(status.Command, "argv[]="); ok {
+		status.Command, _, _ = strings.Cut(argv, " ;")
+	}
+	if t, err := time.Parse("Mon 2006-01-02 15:04:05.999999 MST", properties["ExecMainStartTimestamp"]); err == nil {
+		status.Started = t
+	}
+	return status
 }
 
-func (s *Service) systemctl(args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+// command prepares a program that only ctx can interrupt. A terminal sends
+// Ctrl-C to the whole process group of xs; in a group of its own the program is
+// spared, so a restart that has begun is finished rather than cut off.
+func command(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd
+}
+
+func systemctl(ctx context.Context, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "systemctl", append([]string{"--user"}, args...)...)
-	out, err := cmd.CombinedOutput()
+	out, err := command(ctx, "systemctl", append([]string{"--user"}, args...)...).CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
 
-// logTail returns the last journal lines of the unit, prefixed by a newline,
-// or "" when they cannot be read.
-func (s *Service) logTail() string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// crashReason returns why xray exited according to the unit's journal: its own
+// error, otherwise the last lines, or "" when they cannot be read.
+func (s *Service) crashReason(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "journalctl", "--user", "-u", s.unit,
+	out, err := command(ctx, "journalctl", "--user", "-u", s.unit,
 		"-n", "8", "--no-pager", "-o", "cat").CombinedOutput()
-	if err != nil || len(bytes.TrimSpace(out)) == 0 {
+	log := strings.TrimSpace(string(out))
+	if err != nil || log == "" {
 		return ""
 	}
-	return "\n" + tail(string(out), 8)
-}
-
-// tail returns the last n lines of s.
-func tail(s string, n int) string {
-	lines := strings.Split(strings.TrimSpace(s), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
+	if i := strings.LastIndex(log, startFailure); i >= 0 {
+		line, _, _ := strings.Cut(log[i:], "\n")
+		return ": " + StartError(line)
 	}
-	return strings.Join(lines, "\n")
+	return "\n" + log
 }

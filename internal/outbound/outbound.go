@@ -1,8 +1,10 @@
 // Package outbound models Xray outbound definitions and the configuration
-// assembled from one.
+// assembled from them.
 package outbound
 
-// Tag is the tag every stored outbound is given in the generated config.
+import "maps"
+
+// Tag is the tag of the outbound that carries traffic in the generated config.
 // Routing rules in base.json send proxied traffic to this tag.
 const Tag = "proxy"
 
@@ -15,12 +17,9 @@ var localProtocols = map[string]bool{
 	"loopback":  true,
 }
 
-// WithTag returns a shallow copy of an outbound with its tag set to Tag.
-func WithTag(ob map[string]any) map[string]any {
-	c := make(map[string]any, len(ob)+1)
-	for k, v := range ob {
-		c[k] = v
-	}
+// withTag returns a shallow copy of an outbound with its tag set to Tag.
+func withTag(ob map[string]any) map[string]any {
+	c := maps.Clone(ob)
 	c["tag"] = Tag
 	return c
 }

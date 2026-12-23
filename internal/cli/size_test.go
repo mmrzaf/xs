@@ -14,6 +14,7 @@ func TestParseSize(t *testing.T) {
 		"1.5MiB":  1572864,
 		"2gib":    2 << 30,
 		" 16MiB ": 16777216,
+		"2 MiB":   2 << 20, // as formatBytes prints it
 	}
 	for input, want := range cases {
 		got, err := parseSize(input)
@@ -33,13 +34,13 @@ func TestParseSizeRejects(t *testing.T) {
 
 func TestByteSizeFlag(t *testing.T) {
 	var size byteSize
-	if got := size.String(); got != "0B" {
+	if got := size.String(); got != "0 B" {
 		t.Errorf("zero String = %q", got)
 	}
 	if err := size.Set("2MiB"); err != nil || int64(size) != 2<<20 {
 		t.Errorf("Set(2MiB) = %d, %v", size, err)
 	}
-	if got := size.String(); got != "2MiB" {
+	if got := size.String(); got != "2 MiB" {
 		t.Errorf("String = %q", got)
 	}
 }

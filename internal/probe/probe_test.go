@@ -3,16 +3,19 @@ package probe
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"xs/internal/outbound"
 	"xs/internal/testutil"
 )
 
@@ -31,7 +34,7 @@ func TestProbeReachable(t *testing.T) {
 	srv := testutil.NewTarget(t, http.StatusNoContent)
 	p := fakeProber(t, srv.URL+"/generate_204")
 
-	res := p.probe(context.Background(), "good", testutil.VLESSOutbound("good.example"))
+	res := p.probe(context.Background(), Target{Name: "good", Profile: testutil.Server("good.example")})
 	if !res.OK || res.Err != "" {
 		t.Fatalf("result = %+v", res)
 	}
@@ -44,7 +47,7 @@ func TestProbeBrokenOutbound(t *testing.T) {
 	srv := testutil.NewTarget(t, http.StatusNoContent)
 	p := fakeProber(t, srv.URL)
 
-	res := p.probe(context.Background(), "bad", testutil.VLESSOutbound("broken"))
+	res := p.probe(context.Background(), Target{Name: "bad", Profile: testutil.Server("broken")})
 	if res.OK || !strings.Contains(res.Err, "bad outbound") {
 		t.Errorf("result = %+v", res)
 	}
@@ -54,9 +57,9 @@ func TestProbeRefusedConnection(t *testing.T) {
 	srv := testutil.NewTarget(t, http.StatusNoContent)
 	p := fakeProber(t, srv.URL)
 
-	res := p.probe(context.Background(), "hole", testutil.VLESSOutbound("blackhole"))
-	if res.OK || res.Err == "" {
-		t.Errorf("result = %+v", res)
+	res := p.probe(context.Background(), Target{Name: "hole", Profile: testutil.Server("blackhole")})
+	if want := "dial tcp 192.0.2.1:443: connect: connection refused"; res.OK || res.Err != want {
+		t.Errorf("result = %+v, want the reason from xray's log", res)
 	}
 }
 
@@ -64,7 +67,7 @@ func TestProbeHTTPError(t *testing.T) {
 	srv := testutil.NewTarget(t, http.StatusBadGateway)
 	p := fakeProber(t, srv.URL)
 
-	res := p.probe(context.Background(), "x", testutil.VLESSOutbound("good.example"))
+	res := p.probe(context.Background(), Target{Name: "x", Profile: testutil.Server("good.example")})
 	if res.OK || res.Err != "HTTP 502" {
 		t.Errorf("result = %+v", res)
 	}
@@ -72,7 +75,7 @@ func TestProbeHTTPError(t *testing.T) {
 
 func TestProbeMissingBinary(t *testing.T) {
 	p := Prober{Bin: "/nonexistent/xray", URL: "http://127.0.0.1:1", Timeout: time.Second}
-	res := p.probe(context.Background(), "x", testutil.VLESSOutbound("good.example"))
+	res := p.probe(context.Background(), Target{Name: "x", Profile: testutil.Server("good.example")})
 	if res.OK || !strings.Contains(res.Err, "cannot start xray") {
 		t.Errorf("result = %+v", res)
 	}
@@ -81,42 +84,89 @@ func TestProbeMissingBinary(t *testing.T) {
 func TestProbeAllKeepsOrder(t *testing.T) {
 	srv := testutil.NewTarget(t, http.StatusNoContent)
 	p := fakeProber(t, srv.URL)
-
-	names := []string{"one", "two", "three", "four"}
-	outbounds := []map[string]any{
-		testutil.VLESSOutbound("good.example"),
-		testutil.VLESSOutbound("broken"),
-		testutil.VLESSOutbound("good.example"),
-		testutil.VLESSOutbound("blackhole"),
-	}
-	results := p.ProbeAll(context.Background(), names, outbounds, 2)
-
-	wantOK := []bool{true, false, true, false}
-	for i, r := range results {
-		if r.Name != names[i] || r.OK != wantOK[i] {
+	p.Parallel = 2
+	results := p.ProbeAll(context.Background(), []Target{
+		{Name: "one", Profile: testutil.Server("good.example")},
+		{Name: "two", Profile: testutil.Server("broken")},
+		{Name: "three", Profile: testutil.Server("good.example")},
+		{Name: "four", Err: errors.New("unreadable profile")},
+	})
+	for i, want := range []Result{{Name: "one", OK: true}, {Name: "two"}, {Name: "three", OK: true}, {Name: "four"}} {
+		if r := results[i]; r.Name != want.Name || r.OK != want.OK {
 			t.Errorf("results[%d] = %+v", i, r)
 		}
 	}
+	if results[3].Err != "unreadable profile" {
+		t.Errorf("a target without a profile: %+v", results[3])
+	}
 
 	Sort(results)
-	if !results[0].OK || !results[1].OK || results[2].OK || results[3].OK {
-		t.Errorf("sorted results = %+v", results)
-	}
-	if results[2].Name != "four" || results[3].Name != "two" {
-		t.Errorf("failures must be ordered by name: %+v", results)
-	}
-	if best, ok := Fastest(results); !ok || !best.OK {
-		t.Errorf("fastest = %+v, %v", best, ok)
+	if !results[0].OK || !results[1].OK || results[2].Name != "four" || results[3].Name != "two" {
+		t.Errorf("sorted results = %+v, want failures last and by name", results)
 	}
 }
 
+// An interrupted probe has no verdict, even when a request had succeeded.
 func TestProbeAllCancelled(t *testing.T) {
-	p := Prober{Bin: "/nonexistent/xray", URL: "http://127.0.0.1:1", Timeout: time.Second}
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	results := p.ProbeAll(ctx, []string{"a"}, []map[string]any{testutil.VLESSOutbound("x")}, 1)
-	if results[0].OK || results[0].Err == "" {
-		t.Errorf("results = %+v", results)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+		if requests.Add(1) == 3 {
+			cancel()
+		}
+	}))
+	defer srv.Close()
+	p := fakeProber(t, srv.URL)
+	p.Attempts = 2
+	p.OnResult = func(r Result) {
+		if r.Cancelled {
+			t.Errorf("OnResult called for %+v", r)
+		}
+	}
+	server := testutil.Server("good.example")
+	results := p.ProbeAll(ctx, []Target{{Name: "a", Profile: server}, {Name: "b", Profile: server}, {Name: "c", Profile: server}})
+	counts := map[State]int{}
+	for _, r := range results {
+		counts[r.State()]++
+	}
+	if counts[StateReachable] != 1 || counts[StateCancelled] != 2 {
+		t.Errorf("states = %v, want one finished and two cancelled", counts)
+	}
+}
+
+func TestProbeTimeout(t *testing.T) {
+	p := fakeProber(t, "http://target.example")
+	p.Timeout = 100 * time.Millisecond
+	res := p.probe(context.Background(), Target{Name: "x", Profile: testutil.Server("silent")})
+	if res.OK || res.Err != "timeout" {
+		t.Errorf("result = %+v", res)
+	}
+}
+
+func TestProbeLeavesNothingBehind(t *testing.T) {
+	srv := testutil.NewTarget(t, http.StatusNoContent)
+	p := fakeProber(t, srv.URL)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	for _, address := range []string{"good.example", "broken", "blackhole"} {
+		p.probe(context.Background(), Target{Profile: testutil.Server(address)})
+	}
+	if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
+		t.Errorf("left behind: %v, %v", entries, err)
+	}
+}
+
+func TestProbeSocketPathTooLong(t *testing.T) {
+	p := fakeProber(t, "http://target.example")
+	long := filepath.Join(t.TempDir(), strings.Repeat("x", 100))
+	if err := os.Mkdir(long, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", long)
+	res := p.probe(context.Background(), Target{Profile: testutil.Server("good.example")})
+	if res.OK || !strings.Contains(res.Err, "TMPDIR") {
+		t.Errorf("result = %+v", res)
 	}
 }
 
@@ -135,15 +185,42 @@ func TestFastest(t *testing.T) {
 	}
 }
 
-func TestProbeConfig(t *testing.T) {
-	cfg := probeConfig(12345, testutil.VLESSOutbound("x.example"))
-	testutil.Expect(t, cfg, 12345, "inbounds", 0, "port")
-	testutil.Expect(t, cfg, "127.0.0.1", "inbounds", 0, "listen")
-	testutil.Expect(t, cfg, "socks", "inbounds", 0, "protocol")
+func TestWorthSwitching(t *testing.T) {
+	ms := func(n int) Result { return Result{OK: true, Latency: time.Duration(n) * time.Millisecond} }
+	rate := func(r float64) Result { return Result{OK: true, Down: &Transfer{Sustained: r}} }
+	lossy := ms(50)
+	lossy.Jitter = &Jitter{Samples: 5, Failures: 1}
+	cases := []struct {
+		name          string
+		current, best Result
+		want          bool
+	}{
+		{"noise", ms(212), ms(205), false},
+		{"clearly faster", ms(300), ms(200), true},
+		{"large share of very little", ms(20), ms(10), false},
+		{"current is down", Result{}, ms(900), true},
+		{"current loses requests", lossy, ms(300), true},
+		{"similar rate", rate(4e6), rate(4.5e6), false},
+		{"much higher rate", rate(4e6), rate(6e6), true},
+	}
+	for _, c := range cases {
+		if got := WorthSwitching(c.current, c.best); got != c.want {
+			t.Errorf("%s: WorthSwitching = %v", c.name, got)
+		}
+	}
+}
+
+func TestInstanceConfig(t *testing.T) {
+	prof := testutil.Server("x.example")
+	prof.Outbounds = append(prof.Outbounds, map[string]any{"tag": "warp", "protocol": "freedom"})
+	cfg := instanceConfig("/run/probe.sock", prof)
+	testutil.Expect(t, cfg, "/run/probe.sock", "inbounds", 0, "listen")
+	testutil.Expect(t, cfg, "http", "inbounds", 0, "protocol")
 	testutil.Expect(t, cfg, "proxy", "outbounds", 0, "tag")
 	testutil.Expect(t, cfg, "x.example", "outbounds", 0, "settings", "vnext", 0, "address")
-	if outs := cfg["outbounds"].([]any); len(outs) != 1 {
-		t.Errorf("a probe config must hold only the outbound under test, got %d", len(outs))
+	testutil.Expect(t, cfg, "warp", "outbounds", 1, "tag")
+	if outs := outbound.Outbounds(cfg); len(outs) != 2 {
+		t.Errorf("a probe config must hold the outbound under test and its support, got %d", len(outs))
 	}
 }
 
@@ -170,7 +247,7 @@ func TestProbeStability(t *testing.T) {
 		Samples: 2,
 	})
 
-	res := p.probe(context.Background(), "good", testutil.VLESSOutbound("good.example"))
+	res := p.probe(context.Background(), Target{Name: "good", Profile: testutil.Server("good.example")})
 	if !res.OK || res.Err != "" {
 		t.Fatalf("result = %+v", res)
 	}
@@ -192,7 +269,7 @@ func TestProbeStability(t *testing.T) {
 	if res.Jitter == nil || res.Jitter.Samples != 2 || res.Jitter.Failures != 0 {
 		t.Errorf("jitter = %+v", res.Jitter)
 	}
-	if res.Throttled() || res.broken() || res.lossy() {
+	if res.State() != StateStable {
 		t.Errorf("result must be usable: %+v", res)
 	}
 }
@@ -219,14 +296,14 @@ func TestProbeStabilityThrottled(t *testing.T) {
 		Bytes:   size,
 		Timeout: 10 * time.Second,
 	})
-	res := p.probe(context.Background(), "slow", testutil.VLESSOutbound("good.example"))
+	res := p.probe(context.Background(), Target{Name: "slow", Profile: testutil.Server("good.example")})
 	if !res.OK || res.Down == nil || res.Down.Err != "" {
 		t.Fatalf("result = %+v", res)
 	}
 	if !res.Down.Throttled() {
 		t.Errorf("download = %+v, want throttled", res.Down)
 	}
-	if !res.Throttled() || res.rank() != 1 {
+	if res.State() != StateThrottled {
 		t.Errorf("result = %+v, want degraded", res)
 	}
 }
@@ -248,14 +325,14 @@ func TestProbeStabilityTransferReset(t *testing.T) {
 		Bytes:   size,
 		Timeout: 5 * time.Second,
 	})
-	res := p.probe(context.Background(), "reset", testutil.VLESSOutbound("good.example"))
+	res := p.probe(context.Background(), Target{Name: "reset", Profile: testutil.Server("good.example")})
 	if !res.OK {
 		t.Fatalf("the outbound is reachable: %+v", res)
 	}
 	if res.Down == nil || res.Down.Err == "" {
 		t.Fatalf("download = %+v, want an error", res.Down)
 	}
-	if !res.broken() || res.rank() != 2 {
+	if res.State() != StateBroken {
 		t.Errorf("result = %+v, want broken", res)
 	}
 }
@@ -280,7 +357,7 @@ func TestProbeUploadTimedByResponse(t *testing.T) {
 		Bytes:   size,
 		Timeout: 5 * time.Second,
 	})
-	res := p.probe(context.Background(), "upload", testutil.VLESSOutbound("good.example"))
+	res := p.probe(context.Background(), Target{Name: "upload", Profile: testutil.Server("good.example")})
 	if !res.OK || res.Up == nil || res.Up.Err != "" || res.Up.Bytes != size {
 		t.Fatalf("result = %+v", res.Up)
 	}
@@ -299,7 +376,9 @@ func TestResultState(t *testing.T) {
 		want State
 	}{
 		{"unreachable", Result{}, StateUnreachable},
-		{"stable", Result{OK: true}, StateStable},
+		{"cancelled", Result{Cancelled: true}, StateCancelled},
+		{"reachable", Result{OK: true}, StateReachable},
+		{"stable", Result{OK: true, Down: &Transfer{Sustained: 1e6}}, StateStable},
 		{"broken", Result{OK: true, Down: &Transfer{Err: "reset"}}, StateBroken},
 		{"throttled", Result{OK: true, Down: &Transfer{Burst: 10e6, Sustained: 1e6}}, StateThrottled},
 		{"lossy", Result{OK: true, Jitter: &Jitter{Samples: 5, Failures: 1}}, StateLossy},
@@ -324,7 +403,7 @@ func TestProbeRetries(t *testing.T) {
 
 	p := stabilityProber(t, srv.URL, nil)
 	p.Attempts = 2
-	res := p.probe(context.Background(), "retry", testutil.VLESSOutbound("good.example"))
+	res := p.probe(context.Background(), Target{Name: "retry", Profile: testutil.Server("good.example")})
 	if !res.OK || res.Attempts != 2 || res.Failures != 1 {
 		t.Fatalf("result = %+v", res)
 	}
@@ -352,7 +431,7 @@ func TestProbeChunksLargeDownload(t *testing.T) {
 		Bytes:   size,
 		Timeout: 20 * time.Second,
 	})
-	res := p.probe(context.Background(), "chunked", testutil.VLESSOutbound("good.example"))
+	res := p.probe(context.Background(), Target{Name: "chunked", Profile: testutil.Server("good.example")})
 	if !res.OK || res.Down == nil || res.Down.Err != "" {
 		t.Fatalf("result = %+v", res)
 	}
@@ -385,12 +464,11 @@ func TestMeasureBaseline(t *testing.T) {
 }
 
 func TestTransferThrottled(t *testing.T) {
-	steady := &Transfer{marks: []mark{
+	steady := (&progress{marks: []mark{
 		{256 << 10, 100 * time.Millisecond},
 		{1 << 20, 500 * time.Millisecond},
 		{4 << 20, 2 * time.Second},
-	}}
-	steady.finish()
+	}}).transfer()
 	if steady.Throttled() {
 		t.Errorf("steady = %+v, want not throttled", steady)
 	}
@@ -398,18 +476,16 @@ func TestTransferThrottled(t *testing.T) {
 		t.Errorf("steady sustained = %v", steady.Sustained)
 	}
 
-	slow := &Transfer{marks: []mark{
+	slow := (&progress{marks: []mark{
 		{256 << 10, 10 * time.Millisecond},
 		{1 << 20, 20 * time.Millisecond},
 		{4 << 20, 2 * time.Second},
-	}}
-	slow.finish()
+	}}).transfer()
 	if !slow.Throttled() {
 		t.Errorf("slow = %+v, want throttled", slow)
 	}
 
-	short := &Transfer{marks: []mark{{128 << 10, 100 * time.Millisecond}}}
-	short.finish()
+	short := (&progress{marks: []mark{{128 << 10, 100 * time.Millisecond}}}).transfer()
 	if short.Sustained != 0 || short.Throttled() {
 		t.Errorf("short = %+v, want burst only", short)
 	}
@@ -417,12 +493,11 @@ func TestTransferThrottled(t *testing.T) {
 		t.Errorf("short burst = %v", short.Burst)
 	}
 
-	small := &Transfer{marks: []mark{
+	small := (&progress{marks: []mark{
 		{256 << 10, 10 * time.Millisecond},
 		{512 << 10, 20 * time.Millisecond},
 		{1 << 20, 1020 * time.Millisecond},
-	}}
-	small.finish()
+	}}).transfer()
 	if small.Sustained <= 0 || !small.Throttled() {
 		t.Errorf("small = %+v, want a throttled sustained window", small)
 	}
@@ -434,12 +509,18 @@ func TestTransferThrottled(t *testing.T) {
 }
 
 func TestFastestWithStability(t *testing.T) {
-	throttled := Result{Name: "throttled", OK: true, Latency: 50 * time.Millisecond,
-		Down: &Transfer{Bytes: 4 << 20, Burst: 10e6, Sustained: 4e6}}
-	steady := Result{Name: "steady", OK: true, Latency: 300 * time.Millisecond,
-		Down: &Transfer{Bytes: 4 << 20, Burst: 5e6, Sustained: 4.2e6}}
-	broken := Result{Name: "broken", OK: true, Latency: 10 * time.Millisecond,
-		Down: &Transfer{Err: "reset"}}
+	throttled := Result{
+		Name: "throttled", OK: true, Latency: 50 * time.Millisecond,
+		Down: &Transfer{Bytes: 4 << 20, Burst: 10e6, Sustained: 4e6},
+	}
+	steady := Result{
+		Name: "steady", OK: true, Latency: 300 * time.Millisecond,
+		Down: &Transfer{Bytes: 4 << 20, Burst: 5e6, Sustained: 4.2e6},
+	}
+	broken := Result{
+		Name: "broken", OK: true, Latency: 10 * time.Millisecond,
+		Down: &Transfer{Err: "reset"},
+	}
 	unreachable := Result{Name: "down", OK: false}
 
 	best, ok := Fastest([]Result{throttled, broken, unreachable, steady})
@@ -450,9 +531,11 @@ func TestFastestWithStability(t *testing.T) {
 	if !ok || best.Name != "throttled" {
 		t.Errorf("Fastest = %+v, %v, want the throttled outbound", best, ok)
 	}
-	lossy := Result{Name: "lossy", OK: true, Latency: 10 * time.Millisecond,
+	lossy := Result{
+		Name: "lossy", OK: true, Latency: 10 * time.Millisecond,
 		Down:   &Transfer{Bytes: 4 << 20, Burst: 5e6, Sustained: 4.5e6},
-		Jitter: &Jitter{Samples: 5, Failures: 1}}
+		Jitter: &Jitter{Samples: 5, Failures: 1},
+	}
 	if best, _ := Fastest([]Result{lossy, steady}); best.Name != "steady" {
 		t.Errorf("Fastest = %+v, want the steady outbound over a lossy one", best)
 	}
@@ -466,6 +549,26 @@ func TestFastestWithStability(t *testing.T) {
 	for i, name := range want {
 		if got := results[i].Name; got != name {
 			t.Errorf("results[%d] = %q, want %q", i, got, name)
+		}
+	}
+}
+
+func TestProbeUploadRefusedEarly(t *testing.T) {
+	const size = 8 << 20
+	for status, want := range map[int]string{
+		http.StatusRequestEntityTooLarge: "HTTP 413",
+		http.StatusNoContent:             "before it had the data",
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(status)
+		}))
+		up := measureUpload(context.Background(), newClient(&http.Transport{}, 5*time.Second), srv.URL, size)
+		srv.Close()
+		// Whether the client sees the answer or the closed connection first is
+		// up to the kernel; either way it is not a success.
+		if up.Rate() != 0 || (!strings.Contains(up.Err, want) && up.Err != "connection closed") {
+			t.Errorf("status %d: upload = %+v", status, up)
 		}
 	}
 }

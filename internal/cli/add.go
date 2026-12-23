@@ -1,24 +1,27 @@
 package cli
 
 import (
-	"flag"
+	"context"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
 	"xs/internal/jsonx"
 	"xs/internal/link"
 	"xs/internal/outbound"
+	"xs/internal/xray"
 )
 
-func (a *app) cmdAdd(args []string) error {
-	flags := flag.NewFlagSet("add", flag.ContinueOnError)
+func (a *app) cmdAdd(ctx context.Context, args []string) error {
+	flags := newFlags("add")
 	force := flags.Bool("force", false, "replace an existing outbound with the same name")
 	flags.BoolVar(force, "f", false, "shorthand for --force")
-	pos, err := a.parse("add [--force] [name] <vless-link|file>", flags, args)
+	pos, err := a.parse(flags, args)
 	if err != nil {
 		return err
 	}
-
 	var name, source string
 	switch len(pos) {
 	case 1:
@@ -26,10 +29,10 @@ func (a *app) cmdAdd(args []string) error {
 	case 2:
 		name, source = pos[0], pos[1]
 	default:
-		return usagef("add: expected [name] <vless-link|file>")
+		return usagef("expected [name] and one link, file or -")
 	}
 
-	ob, suggested, err := loadOutboundSource(source)
+	profile, suggested, err := a.readSource(source)
 	if err != nil {
 		return err
 	}
@@ -37,29 +40,87 @@ func (a *app) cmdAdd(args []string) error {
 		name = suggested
 	}
 	if !outbound.ValidName(name) {
-		return fmt.Errorf("cannot derive a valid name; pass one explicitly (letters, digits, '.', '_' and '-')")
+		return errors.New("cannot derive a valid name; pass one explicitly (letters, digits, '.', '_' and '-')")
 	}
-	if err := a.store.Save(name, ob, *force); err != nil {
+	unlock, err := a.store.Lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	active := a.store.Active()
+	if err := a.save(ctx, name, profile, *force); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.out, "added %s\n", name)
+	if name == active {
+		fmt.Fprintf(a.out, "%s is in use; run 'xs use %s' to apply the change\n", name, name)
+	}
 	return nil
 }
 
-// loadOutboundSource reads an outbound from a share link or a JSON file (a
-// complete Xray config or a bare outbound object). The second return value is
-// a suggested name.
-func loadOutboundSource(source string) (map[string]any, string, error) {
-	if strings.Contains(source, "://") {
-		return link.Parse(source)
-	}
-	doc, err := jsonx.ReadObject(expandHome(source))
+// save checks a profile with xray and stores it. Without an xray binary the
+// check is left to the switch, which never skips it.
+func (a *app) save(ctx context.Context, name string, profile outbound.Profile, force bool) error {
+	config, err := jsonx.Encode(outbound.Merge(nil, profile))
 	if err != nil {
-		return nil, "", err
+		return err
 	}
-	ob, _, ok := outbound.Extract(doc)
-	if !ok {
-		return nil, "", fmt.Errorf("%s: no proxy outbound found", source)
+	staged, err := a.store.Stage(config)
+	if err != nil {
+		return err
 	}
-	return ob, outbound.SanitizeName(fileStem(source)), nil
+	defer os.Remove(staged)
+	err = a.ctl.Test(ctx, staged)
+	if errors.Is(err, xray.ErrNoBinary) {
+		fmt.Fprintf(a.errOut, "%s was not checked: %v\n", name, err)
+	} else if err != nil {
+		return err
+	}
+	return a.store.Save(name, profile, force)
+}
+
+// readSource reads a profile from a share link, a JSON file, or standard input
+// holding either. The second return value is a suggested name.
+func (a *app) readSource(source string) (outbound.Profile, string, error) {
+	stem := fileStem(source)
+	var doc map[string]any
+	var err error
+	if source == "-" {
+		var data []byte
+		if data, err = io.ReadAll(a.in); err != nil {
+			return outbound.Profile{}, "", err
+		}
+		// JSON may contain "://" too, but a link never starts with a brace.
+		if text := strings.TrimSpace(string(data)); link.Is(text) && !strings.HasPrefix(text, "{") {
+			return a.readLink(text)
+		}
+		stem = ""
+		if err = jsonx.Decode(data, &doc); err != nil {
+			err = fmt.Errorf("standard input is neither a share link nor a JSON object: %w", err)
+		}
+	} else if link.Is(source) {
+		return a.readLink(source)
+	} else {
+		doc, err = jsonx.ReadObject(expandHome(source))
+	}
+	if err != nil {
+		return outbound.Profile{}, "", err
+	}
+	profile, err := outbound.ReadProfile(doc)
+	if err != nil {
+		return outbound.Profile{}, "", fmt.Errorf("%s: %w", source, err)
+	}
+	return profile, outbound.SanitizeName(stem), nil
+}
+
+func (a *app) readLink(text string) (outbound.Profile, string, error) {
+	parsed, err := link.Parse(text)
+	if err != nil {
+		return outbound.Profile{}, "", err
+	}
+	if len(parsed.Unknown) > 0 {
+		fmt.Fprintf(a.errOut, "xs does not know these link parameters and ignored them: %s\n",
+			strings.Join(parsed.Unknown, ", "))
+	}
+	return outbound.Single(parsed.Outbound), parsed.Name, nil
 }

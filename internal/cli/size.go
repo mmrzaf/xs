@@ -12,7 +12,7 @@ import (
 // decimal (1e3, 1e6) while KiB and MiB are binary (1<<10, 1<<20).
 type byteSize int64
 
-func (s *byteSize) String() string { return formatSize(int64(*s)) }
+func (s *byteSize) String() string { return formatBytes(int64(*s)) }
 
 func (s *byteSize) Set(text string) error {
 	n, err := parseSize(text)
@@ -60,16 +60,14 @@ func parseSize(text string) (int64, error) {
 	return int64(n), nil
 }
 
-// formatSize renders a byte count with the largest exact binary unit.
-func formatSize(n int64) string {
+// formatBytes renders a byte count in the largest fitting binary unit.
+func formatBytes(n int64) string {
 	switch {
-	case n > 0 && n%(1<<30) == 0:
-		return fmt.Sprintf("%dGiB", n>>30)
-	case n > 0 && n%(1<<20) == 0:
-		return fmt.Sprintf("%dMiB", n>>20)
-	case n > 0 && n%(1<<10) == 0:
-		return fmt.Sprintf("%dKiB", n>>10)
+	case n >= 1<<20:
+		return fmt.Sprintf("%.3g MiB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.0f KiB", float64(n)/(1<<10))
 	default:
-		return fmt.Sprintf("%dB", n)
+		return fmt.Sprintf("%d B", n)
 	}
 }
