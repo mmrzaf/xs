@@ -30,6 +30,11 @@ func fakeProber(t *testing.T, url string) Prober {
 	return Prober{Bin: exe, URL: url, Timeout: 3 * time.Second}
 }
 
+// probe tests a single target.
+func (p Prober) probe(ctx context.Context, target Target) Result {
+	return p.ProbeAll(ctx, []Target{target})[0]
+}
+
 func TestProbeReachable(t *testing.T) {
 	srv := testutil.NewTarget(t, http.StatusNoContent)
 	p := fakeProber(t, srv.URL+"/generate_204")
@@ -217,7 +222,7 @@ func TestInstanceConfig(t *testing.T) {
 	testutil.Expect(t, cfg, "/run/probe.sock", "inbounds", 0, "listen")
 	testutil.Expect(t, cfg, "http", "inbounds", 0, "protocol")
 	testutil.Expect(t, cfg, "proxy", "outbounds", 0, "tag")
-	testutil.Expect(t, cfg, "x.example", "outbounds", 0, "settings", "vnext", 0, "address")
+	testutil.Expect(t, cfg, "x.example", "outbounds", 0, "settings", "address")
 	testutil.Expect(t, cfg, "warp", "outbounds", 1, "tag")
 	if outs := outbound.Outbounds(cfg); len(outs) != 2 {
 		t.Errorf("a probe config must hold the outbound under test and its support, got %d", len(outs))
@@ -337,6 +342,151 @@ func TestProbeStabilityTransferReset(t *testing.T) {
 	}
 }
 
+// stallingTarget serves a stability test. Transfers through paths that start
+// with /cut stop after some kilobytes, like behind a filter.
+func stallingTarget(t *testing.T, size int) *httptest.Server {
+	t.Helper()
+	// A server does not notice that the client of an unread upload is gone.
+	over := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/down", "/cut/down":
+			w.Header().Set("Content-Length", strconv.Itoa(size))
+			if r.URL.Path == "/cut/down" {
+				_, _ = w.Write(make([]byte, 50<<10))
+				w.(http.Flusher).Flush()
+				<-over
+				return
+			}
+			_, _ = w.Write(make([]byte, size))
+		case "/up", "/cut/up":
+			if r.URL.Path == "/cut/up" && r.ContentLength > trialUpload {
+				_, _ = io.CopyN(io.Discard, r.Body, trialUpload)
+				<-over
+				return
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(func() {
+		close(over)
+		srv.Close()
+	})
+	return srv
+}
+
+// Broken outbounds must not cost the time limit, nor be waited for in turn.
+func TestProbeStabilityGivesUpOnStalls(t *testing.T) {
+	const size = 2 << 20
+	srv := stallingTarget(t, size)
+	p := stabilityProber(t, srv.URL, &Stability{
+		DownURL: srv.URL + "/cut/down",
+		UpURL:   srv.URL + "/up",
+		Bytes:   size,
+		Timeout: time.Minute,
+		Samples: 5,
+	})
+	p.Timeout = time.Second
+	p.Parallel = 4
+	p.OnMeasure = func(name string) { t.Errorf("%s was measured although its check failed", name) }
+	server := testutil.Server("good.example")
+	start := time.Now()
+	results := p.ProbeAll(context.Background(), []Target{{Name: "a", Profile: server}, {Name: "b", Profile: server}, {Name: "c", Profile: server}})
+	if took := time.Since(start); took > 2500*time.Millisecond {
+		t.Errorf("took %v, want the stall time once and not per outbound", took)
+	}
+	for _, r := range results {
+		if r.State() != StateBroken || r.Down == nil || r.Down.Err != "stalled" || r.Down.Bytes != 50<<10 {
+			t.Errorf("result = %+v, download %+v", r, r.Down)
+		}
+		if r.Up != nil || r.Jitter != nil {
+			t.Errorf("%s was tested further after the download had failed", r.Name)
+		}
+	}
+}
+
+func TestProbeStabilityUploadStalls(t *testing.T) {
+	const size = 2 << 20
+	srv := stallingTarget(t, size)
+	p := stabilityProber(t, srv.URL, &Stability{
+		DownURL: srv.URL + "/down",
+		UpURL:   srv.URL + "/cut/up",
+		Bytes:   size,
+		Timeout: time.Minute,
+		Samples: 5,
+	})
+	p.Timeout = time.Second
+	start := time.Now()
+	res := p.probe(context.Background(), Target{Name: "x", Profile: testutil.Server("good.example")})
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("took %v, want far less than the time limit", took)
+	}
+	if res.State() != StateBroken || res.Up == nil || res.Up.Err != "stalled" || res.Down.Rate() == 0 {
+		t.Errorf("result = %+v, upload %+v", res, res.Up)
+	}
+	if res.Jitter != nil {
+		t.Error("the connection was sampled after the upload had failed")
+	}
+}
+
+// Data that still flows when the time is up makes an outbound slow, not broken.
+func TestProbeStabilitySlow(t *testing.T) {
+	const size = 8 << 20
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/down" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(size))
+		for r.Context().Err() == nil {
+			if _, err := w.Write(make([]byte, 64<<10)); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			time.Sleep(50 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+	p := stabilityProber(t, srv.URL, &Stability{DownURL: srv.URL + "/down", Bytes: size, Timeout: time.Second})
+	res := p.probe(context.Background(), Target{Name: "slow", Profile: testutil.Server("good.example")})
+	if res.State() != StateSlow || !res.Down.TimedOut || res.Down.Rate() <= 0 {
+		t.Errorf("result = %+v, download %+v", res, res.Down)
+	}
+	if best, ok := Fastest([]Result{{Name: "broken", OK: true, Down: &Transfer{Err: "stalled"}}, res}); !ok || best.Name != "slow" {
+		t.Errorf("Fastest = %+v, want the slow outbound over a broken one", best)
+	}
+}
+
+// A dead outbound takes little longer than one timeout, not one per attempt.
+func TestProbeStaggersAttempts(t *testing.T) {
+	p := fakeProber(t, "http://target.example")
+	p.Timeout = 2 * time.Second
+	p.Attempts = 2
+	start := time.Now()
+	res := p.probe(context.Background(), Target{Name: "x", Profile: testutil.Server("silent")})
+	if took := time.Since(start); took > 3700*time.Millisecond {
+		t.Errorf("took %v, want about 3s", took)
+	}
+	if res.OK || res.Attempts != 2 || res.Failures != 2 || res.Err != "timeout" {
+		t.Errorf("result = %+v", res)
+	}
+}
+
+func TestTrialURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://speed.example/__down?bytes=2097152": "https://speed.example/__down?bytes=262144",
+		"https://speed.example/__down?bytes=1000":    "https://speed.example/__down?bytes=1000",
+		"https://files.example/big.bin":              "https://files.example/big.bin",
+	} {
+		if got := (&Stability{DownURL: in}).trialURL(); got != want {
+			t.Errorf("trialURL(%s) = %s, want %s", in, got, want)
+		}
+	}
+}
+
 func TestProbeUploadTimedByResponse(t *testing.T) {
 	const size = 1 << 20
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -381,6 +531,7 @@ func TestResultState(t *testing.T) {
 		{"stable", Result{OK: true, Down: &Transfer{Sustained: 1e6}}, StateStable},
 		{"broken", Result{OK: true, Down: &Transfer{Err: "reset"}}, StateBroken},
 		{"throttled", Result{OK: true, Down: &Transfer{Burst: 10e6, Sustained: 1e6}}, StateThrottled},
+		{"slow", Result{OK: true, Up: &Transfer{Sustained: 1e4, TimedOut: true}}, StateSlow},
 		{"lossy", Result{OK: true, Jitter: &Jitter{Samples: 5, Failures: 1}}, StateLossy},
 	}
 	for _, c := range cases {
@@ -451,7 +602,7 @@ func TestMeasureBaseline(t *testing.T) {
 		UpURL:   srv.URL + "/up",
 		Bytes:   size,
 		Timeout: 10 * time.Second,
-	})
+	}, 5*time.Second)
 	if b.Down == nil || b.Down.Err != "" || b.Down.Bytes != size {
 		t.Errorf("baseline down = %+v", b.Down)
 	}
@@ -563,7 +714,7 @@ func TestProbeUploadRefusedEarly(t *testing.T) {
 			w.Header().Set("Connection", "close")
 			w.WriteHeader(status)
 		}))
-		up := measureUpload(context.Background(), newClient(&http.Transport{}, 5*time.Second), srv.URL, size)
+		up := measureUpload(context.Background(), newClient(&http.Transport{}, 0), srv.URL, size, 5*time.Second)
 		srv.Close()
 		// Whether the client sees the answer or the closed connection first is
 		// up to the kernel; either way it is not a success.

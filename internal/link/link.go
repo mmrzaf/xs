@@ -83,12 +83,14 @@ func parseVLESS(raw string) (Link, error) {
 	}
 
 	params := parseQuery(query)
-	user := map[string]any{
+	settings := map[string]any{
+		"address":    host,
+		"port":       port,
 		"id":         id,
 		"encryption": cmp.Or(params["encryption"], "none"),
 	}
 	if flow := params["flow"]; flow != "" {
-		user["flow"] = flow
+		settings["flow"] = flow
 	}
 	stream, err := streamFromParams(params, host)
 	if err != nil {
@@ -96,15 +98,9 @@ func parseVLESS(raw string) (Link, error) {
 	}
 
 	ob := map[string]any{
-		"tag":      outbound.Tag,
-		"protocol": "vless",
-		"settings": map[string]any{
-			"vnext": []any{map[string]any{
-				"address": host,
-				"port":    port,
-				"users":   []any{user},
-			}},
-		},
+		"tag":            outbound.Tag,
+		"protocol":       "vless",
+		"settings":       settings,
 		"streamSettings": stream,
 	}
 

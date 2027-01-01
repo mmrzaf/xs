@@ -89,22 +89,13 @@ func Expect(t testing.TB, doc map[string]any, want any, path ...any) {
 	}
 }
 
-// VLESSOutbound returns a minimal VLESS outbound for tests.
-func VLESSOutbound(address string) map[string]any {
-	return map[string]any{
+// Server returns the profile of a minimal VLESS outbound.
+func Server(address string) outbound.Profile {
+	return outbound.Single(map[string]any{
 		"protocol": "vless",
-		"settings": map[string]any{
-			"vnext": []any{map[string]any{
-				"address": address,
-				"port":    443,
-				"users":   []any{map[string]any{"id": "u", "encryption": "none"}},
-			}},
-		},
-	}
+		"settings": map[string]any{"address": address, "port": 443, "id": "u", "encryption": "none"},
+	})
 }
-
-// Server returns the one-outbound profile of VLESSOutbound.
-func Server(address string) outbound.Profile { return outbound.Single(VLESSOutbound(address)) }
 
 // NewTarget starts an HTTP server that answers every request with status.
 func NewTarget(t testing.TB, status int) *httptest.Server {

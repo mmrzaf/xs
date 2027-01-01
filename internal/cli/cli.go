@@ -122,6 +122,10 @@ func (a *app) Run(ctx context.Context, command string, args []string) error {
 		run = a.cmdImport
 	case "ls", "list":
 		command, run = "ls", a.cmdList
+	case "mv":
+		run = a.cmdRename
+	case "completion":
+		run = a.cmdCompletion
 	case "use":
 		run = a.cmdUse
 	case "back":

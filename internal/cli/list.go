@@ -11,12 +11,20 @@ import (
 )
 
 func (a *app) cmdList(_ context.Context, args []string) error {
-	if err := a.parseNone(newFlags("ls"), args); err != nil {
+	flags := newFlags("ls")
+	bare := flags.Bool("names", false, "print only the names, one per line")
+	if err := a.parseNone(flags, args); err != nil {
 		return err
 	}
 	names, err := a.store.List()
 	if err != nil {
 		return err
+	}
+	if *bare {
+		for _, name := range names {
+			fmt.Fprintln(a.out, name)
+		}
+		return nil
 	}
 	if len(names) == 0 {
 		fmt.Fprintln(a.out, "no outbounds yet; add one with: xs add <vless-link>")

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -48,6 +49,21 @@ func (a *app) mustRun(t *testing.T, command string, args ...string) {
 	t.Helper()
 	if err := a.Run(context.Background(), command, args); err != nil {
 		t.Fatalf("xs %s %v: %v", command, args, err)
+	}
+}
+
+// mustSave stores an outbound to the given server address.
+func (a *app) mustSave(t *testing.T, name, address string) {
+	t.Helper()
+	if err := a.store.Save(name, testutil.Server(address), false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (a *app) mustSaveBase(t *testing.T, base map[string]any) {
+	t.Helper()
+	if err := a.store.SaveBase(base); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -151,7 +167,7 @@ func TestImportUseBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	testutil.Expect(t, generated, "proxy", "outbounds", 0, "tag")
-	testutil.Expect(t, generated, "a.example", "outbounds", 0, "settings", "vnext", 0, "address")
+	testutil.Expect(t, generated, "a.example", "outbounds", 0, "settings", "address")
 	testutil.Expect(t, generated, "direct", "outbounds", 1, "tag")
 	testutil.Expect(t, generated, "proxy", "routing", "rules", 1, "outboundTag")
 
@@ -283,7 +299,7 @@ func TestAddLinkAndFile(t *testing.T) {
 	}
 	app.mustRun(t, "add", "--force", "NL-1", "vless://"+testID+"@other.example.com:443")
 	p, _ := app.store.Load("NL-1")
-	testutil.Expect(t, p.Primary(), "other.example.com", "settings", "vnext", 0, "address")
+	testutil.Expect(t, p.Primary(), "other.example.com", "settings", "address")
 
 	// Flags may follow the arguments.
 	app.mustRun(t, "add", "late", "vless://"+testID+"@late.example.com:443", "--force")
@@ -321,6 +337,64 @@ func TestRemoveAndList(t *testing.T) {
 	}
 }
 
+func TestRename(t *testing.T) {
+	app, out, _ := newTestApp(t)
+	app.mustSaveBase(t, map[string]any{})
+	for _, name := range []string{"nl-reality", "de-ws"} {
+		app.mustSave(t, name, name+".example")
+	}
+	app.mustRun(t, "use", "nl-reality")
+	app.mustRun(t, "mv", "real", "amsterdam")
+	if active := app.store.Active(); active != "amsterdam" {
+		t.Errorf("active = %q, want the outbound under its new name", active)
+	}
+	if err := runErr(app, "mv", "amsterdam", "de-ws"); !errors.Is(err, store.ErrExists) {
+		t.Errorf("mv onto another outbound: %v", err)
+	}
+	if err := runErr(app, "mv", "amsterdam", "../x"); err == nil {
+		t.Error("mv accepted a name that leaves the directory")
+	}
+	out.Reset()
+	app.mustRun(t, "ls", "--names")
+	if out.String() != "amsterdam\nde-ws\n" {
+		t.Errorf("ls --names = %q", out)
+	}
+}
+
+func TestCompletion(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is not installed")
+	}
+	app, out, _ := newTestApp(t)
+	app.mustRun(t, "completion")
+	// Stands in for the installed xs.
+	const stub = `xs() {
+  case "$*" in
+  "ls --names") echo nl-reality; echo de-ws ;;
+  "--dir /other ls --names") echo elsewhere ;;
+  "help probe") printf 'usage: xs probe\n  -json\n    \tprint JSON\n  -stability\n' ;;
+  esac
+}
+`
+	for line, want := range map[string]string{
+		"xs pr":                  "probe",
+		"xs use ":                "nl-reality de-ws",
+		"xs probe --stability n": "nl-reality",
+		"xs probe --s":           "--stability",
+		"xs --dir /other use ":   "elsewhere",
+		"xs doctor ":             "",
+	} {
+		words := strings.Split(line, " ")
+		script := stub + out.String() + fmt.Sprintf("COMP_WORDS=(%s%s); COMP_CWORD=%d; _xs; echo ${COMPREPLY[*]}",
+			line, map[bool]string{true: "''"}[strings.HasSuffix(line, " ")], len(words)-1)
+		got, err := exec.Command(bash, "--norc", "-c", script).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(got)) != want {
+			t.Errorf("%q completes to %q (%v), want %q", line, got, err, want)
+		}
+	}
+}
+
 func TestBackWithoutPrevious(t *testing.T) {
 	app, _, _ := newTestApp(t)
 	if err := runErr(app, "back"); err == nil || !strings.Contains(err.Error(), "no previous config") {
@@ -347,13 +421,9 @@ func TestUseErrors(t *testing.T) {
 
 func TestUseCheck(t *testing.T) {
 	app, out, ctl := newTestApp(t)
-	if err := app.store.SaveBase(map[string]any{"inbounds": []any{}}); err != nil {
-		t.Fatal(err)
-	}
+	app.mustSaveBase(t, map[string]any{})
 	for _, name := range []string{"a", "b"} {
-		if err := app.store.Save(name, testutil.Server(name+".example"), false); err != nil {
-			t.Fatal(err)
-		}
+		app.mustSave(t, name, name+".example")
 	}
 
 	app.mustRun(t, "use", "a")
@@ -387,13 +457,9 @@ func TestUseFastest(t *testing.T) {
 	t.Setenv(testutil.FakeXrayEnv, "1")
 	srv := testutil.NewTarget(t, http.StatusNoContent)
 
-	if err := app.store.SaveBase(map[string]any{"inbounds": []any{}}); err != nil {
-		t.Fatal(err)
-	}
+	app.mustSaveBase(t, map[string]any{})
 	for name, address := range map[string]string{"good": "good.example", "dead": "broken", "hole": "blackhole"} {
-		if err := app.store.Save(name, testutil.Server(address), false); err != nil {
-			t.Fatal(err)
-		}
+		app.mustSave(t, name, address)
 	}
 
 	app.mustRun(t, "use", "--fastest", "--url", srv.URL+"/generate_204", "--timeout", "3s")
@@ -442,12 +508,8 @@ func TestProbeCommand(t *testing.T) {
 	if err := runErr(app, "probe"); err == nil || !strings.Contains(err.Error(), "no outbounds") {
 		t.Errorf("probe with an empty store: %v", err)
 	}
-	if err := app.store.Save("good", testutil.Server("good.example"), false); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.store.Save("dead", testutil.Server("broken"), false); err != nil {
-		t.Fatal(err)
-	}
+	app.mustSave(t, "good", "good.example")
+	app.mustSave(t, "dead", "broken")
 
 	app.mustRun(t, "probe", "--url", srv.URL, "good", "good", "dead")
 	// The duplicate argument is probed once: one table row per outbound.
@@ -471,7 +533,7 @@ func TestProbeCommand(t *testing.T) {
 	}
 }
 
-func TestStabilityDefaultsToSequential(t *testing.T) {
+func TestStabilityMeasuresOneAtATime(t *testing.T) {
 	newOptions := func(t *testing.T, args ...string) probeOptions {
 		t.Helper()
 		var opts probeOptions
@@ -483,14 +545,11 @@ func TestStabilityDefaultsToSequential(t *testing.T) {
 		return opts.withDefaults(flags)
 	}
 
-	if opts := newOptions(t, "--stability"); opts.parallel != 1 {
-		t.Errorf("parallel = %d, want 1 for a stability run", opts.parallel)
+	if opts := newOptions(t, "--stability"); opts.parallel != defaultParallel || opts.measured != 1 {
+		t.Errorf("checks %d, measurements %d at a time, want %d and 1", opts.parallel, opts.measured, defaultParallel)
 	}
-	if opts := newOptions(t, "--stability", "--parallel", "3"); opts.parallel != 3 {
-		t.Errorf("parallel = %d, want the explicit 3", opts.parallel)
-	}
-	if opts := newOptions(t); opts.parallel != defaultParallel {
-		t.Errorf("parallel = %d, want %d without stability", opts.parallel, defaultParallel)
+	if opts := newOptions(t, "--stability", "--parallel", "3"); opts.parallel != 3 || opts.measured != 3 {
+		t.Errorf("checks %d, measurements %d at a time, want the explicit 3", opts.parallel, opts.measured)
 	}
 }
 
@@ -499,9 +558,7 @@ func TestProbeStability(t *testing.T) {
 	t.Setenv(testutil.FakeXrayEnv, "1")
 	const size = 1 << 20
 	srv, uploaded := testutil.NewStabilityTarget(t, size)
-	if err := app.store.Save("good", testutil.Server("good.example"), false); err != nil {
-		t.Fatal(err)
-	}
+	app.mustSave(t, "good", "good.example")
 
 	app.mustRun(t, "probe", "--stability", "--stability-bytes", "1MiB",
 		"--stability-time", "5s", "--stability-samples", "2",
@@ -532,14 +589,37 @@ func TestProbeStability(t *testing.T) {
 	}
 }
 
+func TestProbeSuggestsAWorkingOutbound(t *testing.T) {
+	app, _, _ := newTestApp(t)
+	var notes bytes.Buffer
+	app.errOut = &notes
+	t.Setenv(testutil.FakeXrayEnv, "1")
+	srv := testutil.NewTarget(t, http.StatusNoContent)
+	app.mustSaveBase(t, map[string]any{})
+	for name, address := range map[string]string{"good": "good.example", "dead": "blackhole"} {
+		app.mustSave(t, name, address)
+	}
+	const hint = "switch with: xs use good"
+
+	app.mustRun(t, "use", "dead")
+	app.mustRun(t, "probe", "--url", srv.URL)
+	if !strings.Contains(notes.String(), "dead is in use but unreachable; "+hint) {
+		t.Errorf("no hint for a dead active outbound:\n%s", &notes)
+	}
+	app.mustRun(t, "use", "good")
+	notes.Reset()
+	app.mustRun(t, "probe", "--url", srv.URL)
+	if strings.Contains(notes.String(), hint) {
+		t.Errorf("hint although the active outbound works:\n%s", &notes)
+	}
+}
+
 func TestProbeJSON(t *testing.T) {
 	app, out, _ := newTestApp(t)
 	app.errOut = &bytes.Buffer{}
 	t.Setenv(testutil.FakeXrayEnv, "1")
 	srv := testutil.NewTarget(t, http.StatusNoContent)
-	if err := app.store.Save("good", testutil.Server("good.example"), false); err != nil {
-		t.Fatal(err)
-	}
+	app.mustSave(t, "good", "good.example")
 
 	app.mustRun(t, "probe", "--json", "--url", srv.URL, "good")
 	var report struct {
@@ -564,12 +644,8 @@ func TestProbeJSON(t *testing.T) {
 
 func TestRemoveActive(t *testing.T) {
 	app, _, _ := newTestApp(t)
-	if err := app.store.SaveBase(map[string]any{"inbounds": []any{}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.store.Save("good", testutil.Server("good.example"), false); err != nil {
-		t.Fatal(err)
-	}
+	app.mustSaveBase(t, map[string]any{})
+	app.mustSave(t, "good", "good.example")
 	app.mustRun(t, "use", "good")
 
 	err := runErr(app, "rm", "good")
@@ -602,12 +678,8 @@ func TestDoctor(t *testing.T) {
 		t.Error("a missing base.json must fail")
 	}
 
-	if err := app.store.SaveBase(map[string]any{"inbounds": []any{}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.store.Save("good", testutil.Server("good.example"), false); err != nil {
-		t.Fatal(err)
-	}
+	app.mustSaveBase(t, map[string]any{})
+	app.mustSave(t, "good", "good.example")
 	app.mustRun(t, "use", "good")
 	ctl.Command = "/opt/xray run -c " + app.store.ConfigPath()
 	err := doctor("base.json is readable", "1 outbound readable", "xray binary", "active outbound good", "the service is active")
@@ -717,13 +789,9 @@ func TestLocalProxy(t *testing.T) {
 
 func TestPartialNames(t *testing.T) {
 	app, out, _ := newTestApp(t)
-	if err := app.store.SaveBase(map[string]any{"inbounds": []any{}}); err != nil {
-		t.Fatal(err)
-	}
+	app.mustSaveBase(t, map[string]any{})
 	for _, name := range []string{"amber-ws", "harbor-42-xhttp", "harbor-42-reality"} {
-		if err := app.store.Save(name, testutil.Server(name+".example"), false); err != nil {
-			t.Fatal(err)
-		}
+		app.mustSave(t, name, name+".example")
 	}
 
 	app.mustRun(t, "use", "42-xhttp")
@@ -855,13 +923,9 @@ func TestUseFastestInterrupted(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	if err := app.store.SaveBase(map[string]any{}); err != nil {
-		t.Fatal(err)
-	}
+	app.mustSaveBase(t, map[string]any{})
 	for _, name := range []string{"a", "b", "c"} {
-		if err := app.store.Save(name, testutil.Server(name+".example"), false); err != nil {
-			t.Fatal(err)
-		}
+		app.mustSave(t, name, name+".example")
 	}
 	err := app.Run(ctx, "use", []string{"--fastest", "--attempts", "1", "--parallel", "1", "--url", srv.URL})
 	if got := app.exitCode(err); got != exitInterrupted {
@@ -876,13 +940,9 @@ func TestUseFastestStaysOnNoise(t *testing.T) {
 	app, out, ctl := newTestApp(t)
 	t.Setenv(testutil.FakeXrayEnv, "1")
 	srv := testutil.NewTarget(t, http.StatusNoContent)
-	if err := app.store.SaveBase(map[string]any{}); err != nil {
-		t.Fatal(err)
-	}
+	app.mustSaveBase(t, map[string]any{})
 	for _, name := range []string{"a", "b", "c"} {
-		if err := app.store.Save(name, testutil.Server(name+".example"), false); err != nil {
-			t.Fatal(err)
-		}
+		app.mustSave(t, name, name+".example")
 	}
 	app.mustRun(t, "use", "b")
 	// Three local tunnels differ by well under the margin, in any order.
@@ -899,9 +959,7 @@ func TestProbeKeepsGoingPastBrokenProfiles(t *testing.T) {
 	t.Setenv(testutil.FakeXrayEnv, "1")
 	srv := testutil.NewTarget(t, http.StatusNoContent)
 	for _, name := range []string{"good", "bad"} {
-		if err := app.store.Save(name, testutil.Server(name+".example"), false); err != nil {
-			t.Fatal(err)
-		}
+		app.mustSave(t, name, name+".example")
 	}
 	writeTestFile(t, filepath.Join(app.store.Dir, "outbounds"), "bad.json", `{"protocol": `)
 	app.mustRun(t, "probe", "--url", srv.URL)
@@ -952,9 +1010,7 @@ func TestAddChecksWithXray(t *testing.T) {
 
 	// Replacing the outbound in use does not change the running config.
 	ctl.TestErr = nil
-	if err := app.store.SaveBase(map[string]any{}); err != nil {
-		t.Fatal(err)
-	}
+	app.mustSaveBase(t, map[string]any{})
 	app.mustRun(t, "use", "a")
 	app.mustRun(t, "add", "--force", "a", "vless://"+testID+"@b.example.com:443")
 	if !strings.Contains(out.String(), "run 'xs use a' to apply") {
@@ -982,12 +1038,8 @@ func TestImportKeepsTheFirstHop(t *testing.T) {
 
 func TestBackToTheSameConfig(t *testing.T) {
 	app, out, ctl := newTestApp(t)
-	if err := app.store.SaveBase(map[string]any{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.store.Save("a", testutil.Server("a.example"), false); err != nil {
-		t.Fatal(err)
-	}
+	app.mustSaveBase(t, map[string]any{})
+	app.mustSave(t, "a", "a.example")
 	app.mustRun(t, "use", "a")
 	writeTestFile(t, app.store.Dir, "config.json.prev", readFile(t, app.store.ConfigPath()))
 	app.mustRun(t, "back")

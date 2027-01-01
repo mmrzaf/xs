@@ -33,6 +33,7 @@ type probeOptions struct {
 	url      string
 	timeout  time.Duration
 	parallel int
+	measured int // outbounds under load at the same time
 	attempts int
 
 	stability        bool
@@ -48,8 +49,8 @@ type probeOptions struct {
 func (o *probeOptions) register(flags *flag.FlagSet) {
 	o.stabilityBytes = defaultStabilityBytes
 	flags.StringVar(&o.url, "url", defaultProbeURL, "URL fetched through each outbound")
-	flags.DurationVar(&o.timeout, "timeout", defaultProbeTimeout, "time limit per latency request")
-	flags.IntVar(&o.parallel, "parallel", defaultParallel, "outbounds probed at the same time; 1 with --stability unless given")
+	flags.DurationVar(&o.timeout, "timeout", defaultProbeTimeout, "time limit per latency request, and how long a transfer may stand still")
+	flags.IntVar(&o.parallel, "parallel", defaultParallel, "outbounds probed at the same time; --stability measures one at a time unless this is given")
 	flags.IntVar(&o.attempts, "attempts", defaultAttempts, "latency requests per outbound; the best one counts")
 	flags.BoolVar(&o.stability, "stability", false, "also test throughput and jitter")
 	flags.StringVar(&o.stabilityMode, "stability-mode", "both", "directions of the stability test: down, up or both")
@@ -61,13 +62,15 @@ func (o *probeOptions) register(flags *flag.FlagSet) {
 	flags.StringVar(&o.jitterURL, "jitter-url", "", "URL for the latency samples (default: --url)")
 }
 
-// withDefaults makes a stability run sequential unless --parallel was given:
-// parallel bulk transfers share the local uplink and distort the rates.
+// withDefaults makes the bulk transfers sequential unless --parallel was given:
+// together they share the local uplink and distort the rates. The checks before
+// them always run side by side.
 func (o probeOptions) withDefaults(flags *flag.FlagSet) probeOptions {
 	group := flag.NewFlagSet("", flag.ContinueOnError)
 	group.Int("parallel", 0, "")
-	if o.stability && givenOf(flags, group) == "" {
-		o.parallel = 1
+	o.measured = 1
+	if givenOf(flags, group) != "" {
+		o.measured = o.parallel
 	}
 	return o
 }
@@ -102,10 +105,11 @@ func (o probeOptions) stabilityTest() (*probe.Stability, error) {
 		return nil, usagef("--stability-samples must not be negative")
 	}
 	s := &probe.Stability{
-		JitterURL: cmp.Or(o.jitterURL, o.url),
+		JitterURL: o.jitterURL,
 		Bytes:     int64(o.stabilityBytes),
 		Timeout:   o.stabilityTime,
 		Samples:   o.stabilitySamples,
+		Parallel:  o.measured,
 	}
 	if o.stabilityMode != "up" {
 		// The default endpoint refuses a bytes parameter above the chunk size.
@@ -121,7 +125,10 @@ func (o probeOptions) stabilityTest() (*probe.Stability, error) {
 			return nil, err
 		}
 	}
-	return s, checkURL("jitter-url", s.JitterURL)
+	if s.JitterURL != "" {
+		return s, checkURL("jitter-url", s.JitterURL)
+	}
+	return s, nil
 }
 
 // checkURL returns a usage error unless the value of a flag is an HTTP URL.
@@ -157,7 +164,7 @@ func (a *app) cmdProbe(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		b := probe.MeasureBaseline(ctx, stability)
+		b := probe.MeasureBaseline(ctx, stability, opts.timeout)
 		baseline = &b
 	}
 
@@ -176,8 +183,12 @@ func (a *app) cmdProbe(ctx context.Context, args []string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if _, ok := probe.Fastest(results); !ok {
+	best, ok := probe.Fastest(results)
+	if !ok {
 		return errors.New("no outbound is reachable")
+	}
+	if !*asJSON {
+		a.suggest(results, best)
 	}
 	return nil
 }
@@ -217,8 +228,8 @@ func (a *app) probe(ctx context.Context, names []string, opts probeOptions, show
 		if mode == "both" {
 			mode = "down+up"
 		}
-		fmt.Fprintf(a.errOut, "stability: %s, %s per direction, %s, parallel %d\n",
-			mode, formatBytes(stability.Bytes), plural(stability.Samples, "sample"), opts.parallel)
+		fmt.Fprintf(a.errOut, "stability: %s, %s per direction, %s, %d at a time\n",
+			mode, formatBytes(stability.Bytes), plural(stability.Samples, "sample"), stability.Parallel)
 	}
 	if !isTerminal(a.errOut) {
 		return p.ProbeAll(ctx, targets), nil
@@ -226,13 +237,28 @@ func (a *app) probe(ctx context.Context, names []string, opts probeOptions, show
 	// One line that is overwritten as outbounds finish; the sorted table is
 	// the only place results are printed.
 	done := 0
+	line := func(format string, args ...any) {
+		fmt.Fprintf(a.errOut, "\r%d/%d done, %s\x1b[K", done, len(targets), fmt.Sprintf(format, args...))
+	}
+	p.OnMeasure = func(name string) { line("measuring %s", name) }
 	p.OnResult = func(r probe.Result) {
 		done++
-		fmt.Fprintf(a.errOut, "\rprobing %d/%d: %s %s\x1b[K", done, len(targets), r.Name, r.State())
+		line("%s is %s", r.Name, r.State())
 	}
 	results := p.ProbeAll(ctx, targets)
 	fmt.Fprint(a.errOut, "\r\x1b[K")
 	return results, nil
+}
+
+// suggest names the best outbound when the active one failed the probe and
+// another one did not.
+func (a *app) suggest(results []probe.Result, best probe.Result) {
+	active := a.store.Active()
+	for _, r := range results {
+		if r.Name == active && !r.Usable() && best.Usable() {
+			fmt.Fprintf(a.errOut, "%s is in use but %s; switch with: xs use %s\n", active, r.State(), best.Name)
+		}
+	}
 }
 
 // probeTargets loads the named outbounds, or all of them when names is empty.

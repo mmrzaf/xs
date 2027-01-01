@@ -18,6 +18,12 @@ type Info struct {
 func Describe(ob map[string]any) Info {
 	info := Info{Protocol: jsonx.Str(ob["protocol"])}
 
+	// The address of a WireGuard outbound is its own, inside the tunnel.
+	if endpoint := jsonx.Str(jsonx.At(ob, "settings", "peers", 0, "endpoint")); endpoint != "" {
+		info.Server, info.Transport = endpoint, transport(ob)
+		return info
+	}
+
 	var server any
 	for _, key := range []string{"vnext", "servers"} {
 		if v := jsonx.At(ob, "settings", key, 0); v != nil {

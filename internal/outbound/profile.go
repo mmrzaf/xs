@@ -88,7 +88,8 @@ func (p Profile) Validate() error {
 
 // ReadProfile returns the profile held by a JSON document: a chain, a bare
 // outbound object, or a complete Xray config. From a complete config it takes
-// the proxy outbound together with the outbounds that one dials through.
+// the proxy outbound together with the outbounds that one dials through. The
+// outbounds are returned in the form of Flat.
 func ReadProfile(doc map[string]any) (Profile, error) {
 	var p Profile
 	switch {
@@ -119,6 +120,9 @@ func ReadProfile(doc map[string]any) (Profile, error) {
 		p = Single(doc)
 	default:
 		return Profile{}, ErrNoProxy
+	}
+	for i, ob := range p.Outbounds {
+		p.Outbounds[i] = Flat(ob)
 	}
 	return p, p.Validate()
 }
