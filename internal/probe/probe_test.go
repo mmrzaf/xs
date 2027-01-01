@@ -217,7 +217,7 @@ func TestInstanceConfig(t *testing.T) {
 	testutil.Expect(t, cfg, "/run/probe.sock", "inbounds", 0, "listen")
 	testutil.Expect(t, cfg, "http", "inbounds", 0, "protocol")
 	testutil.Expect(t, cfg, "proxy", "outbounds", 0, "tag")
-	testutil.Expect(t, cfg, "x.example", "outbounds", 0, "settings", "vnext", 0, "address")
+	testutil.Expect(t, cfg, "x.example", "outbounds", 0, "settings", "address")
 	testutil.Expect(t, cfg, "warp", "outbounds", 1, "tag")
 	if outs := outbound.Outbounds(cfg); len(outs) != 2 {
 		t.Errorf("a probe config must hold the outbound under test and its support, got %d", len(outs))

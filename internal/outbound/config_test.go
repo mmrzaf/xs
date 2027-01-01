@@ -31,14 +31,14 @@ func TestMergeConfig(t *testing.T) {
 		]
 	}`)
 	before := jsonx.Canonical(base)
-	ob := testutil.VLESSOutbound("new.example")
+	p := testutil.Server("new.example")
 
-	cfg := outbound.Merge(base, outbound.Single(ob))
+	cfg := outbound.Merge(base, p)
 
 	if jsonx.Canonical(base) != before {
 		t.Error("Merge modified the base")
 	}
-	if _, tagged := ob["tag"]; tagged {
+	if _, tagged := p.Primary()["tag"]; tagged {
 		t.Error("Merge modified the outbound")
 	}
 	outs := cfg["outbounds"].([]any)
@@ -46,14 +46,14 @@ func TestMergeConfig(t *testing.T) {
 		t.Fatalf("outbounds = %d, want 3", len(outs))
 	}
 	testutil.Expect(t, cfg, "proxy", "outbounds", 0, "tag")
-	testutil.Expect(t, cfg, "new.example", "outbounds", 0, "settings", "vnext", 0, "address")
+	testutil.Expect(t, cfg, "new.example", "outbounds", 0, "settings", "address")
 	testutil.Expect(t, cfg, "direct", "outbounds", 1, "tag")
 	testutil.Expect(t, cfg, "block", "outbounds", 2, "tag")
 	testutil.Expect(t, cfg, 1080, "inbounds", 0, "port")
 }
 
 func TestMergeConfigWithoutBaseOutbounds(t *testing.T) {
-	cfg := outbound.Merge(map[string]any{"log": map[string]any{}}, outbound.Single(testutil.VLESSOutbound("x")))
+	cfg := outbound.Merge(map[string]any{"log": map[string]any{}}, testutil.Server("x"))
 	if outs := cfg["outbounds"].([]any); len(outs) != 1 {
 		t.Errorf("outbounds = %d, want 1", len(outs))
 	}

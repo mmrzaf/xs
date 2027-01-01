@@ -8,7 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -86,7 +86,7 @@ func (s Store) List() ([]string, error) {
 			names = append(names, name)
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names, nil
 }
 
@@ -198,6 +198,19 @@ func (s Store) Remove(name string) error {
 	return err
 }
 
+// Rename gives a stored outbound another name, which must be free.
+func (s Store) Rename(from, to string) error {
+	if !outbound.ValidName(to) {
+		return fmt.Errorf("invalid outbound name %q (use letters, digits, '.', '_' and '-')", to)
+	}
+	if _, err := os.Stat(s.outboundPath(to)); err == nil {
+		return fmt.Errorf("outbound %q %w", to, ErrExists)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return os.Rename(s.outboundPath(from), s.outboundPath(to))
+}
+
 // LoadBase reads base.json.
 func (s Store) LoadBase() (map[string]any, error) {
 	base, err := jsonx.ReadObject(s.BasePath())
@@ -267,7 +280,12 @@ func (s Store) Active() string {
 	if err != nil {
 		return ""
 	}
-	current := outbound.Outbounds(cfg)
+	current := slices.Clone(outbound.Outbounds(cfg))
+	for i, ob := range current {
+		if ob, ok := ob.(map[string]any); ok {
+			current[i] = outbound.Flat(ob)
+		}
+	}
 	names, _ := s.List()
 	active, longest := "", 0
 	for _, name := range names {

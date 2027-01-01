@@ -27,6 +27,12 @@ func TestDescribe(t *testing.T) {
 		t.Errorf("Describe(flat) = %+v", info)
 	}
 
+	wireguard := parseDoc(t, `{"protocol": "wireguard", "settings": {
+		"address": ["10.0.0.2/32"], "peers": [{"endpoint": "wg.example:51820"}]}}`)
+	if info := outbound.Describe(wireguard); info.Server != "wg.example:51820" || info.Transport != "udp" {
+		t.Errorf("Describe(wireguard) = %+v, want the peer and not its own address", info)
+	}
+
 	for doc, want := range map[string]string{
 		`{"protocol": "vless", "streamSettings": {"network": "raw", "security": "reality"}}`: "tcp+reality",
 		`{"protocol": "masque", "streamSettings": {"method": "masque", "security": "tls"}}`:  "masque+tls",

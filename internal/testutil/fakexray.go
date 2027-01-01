@@ -43,7 +43,7 @@ func fakeXray(args []string) error {
 	if err := jsonx.Decode(data, &cfg); err != nil {
 		return err
 	}
-	mode := jsonx.Str(jsonx.At(cfg, "outbounds", 0, "settings", "vnext", 0, "address"))
+	mode := jsonx.Str(jsonx.At(cfg, "outbounds", 0, "settings", "address"))
 	if mode == "broken" {
 		return fmt.Errorf("failed to create server > app/proxyman/outbound: bad outbound")
 	}

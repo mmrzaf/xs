@@ -45,6 +45,26 @@ func TestLockIsExclusive(t *testing.T) {
 	}
 }
 
+// Files written by hand or by an older xs keep their servers in a list.
+func TestActiveInTheListForm(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	const old = `{"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "a.example", "port": 443, "users": [{"id": "u"}]}]}}`
+	if err := s.Save("other", testutil.Server("b.example"), false); err != nil {
+		t.Fatal(err)
+	}
+	for path, content := range map[string]string{
+		s.outboundPath("a"): old,
+		s.ConfigPath():      `{"outbounds": [` + old + `]}`,
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if active := s.Active(); active != "a" {
+		t.Errorf("Active = %q, want a", active)
+	}
+}
+
 func TestStoreRoundTrip(t *testing.T) {
 	s := Store{Dir: t.TempDir()}
 
@@ -67,7 +87,7 @@ func TestStoreRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	testutil.Expect(t, p.Primary(), "proxy", "tag")
-	testutil.Expect(t, p.Primary(), "a.example", "settings", "vnext", 0, "address")
+	testutil.Expect(t, p.Primary(), "a.example", "settings", "address")
 
 	err = s.Save("a", testutil.Server("other.example"), false)
 	if !errors.Is(err, ErrExists) {
@@ -77,7 +97,7 @@ func TestStoreRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _ = s.Load("a")
-	testutil.Expect(t, p.Primary(), "other.example", "settings", "vnext", 0, "address")
+	testutil.Expect(t, p.Primary(), "other.example", "settings", "address")
 
 	if err := s.Save("../evil", testutil.Server("x"), true); err == nil {
 		t.Error("path traversal in a name must be rejected")

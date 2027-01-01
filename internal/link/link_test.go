@@ -33,11 +33,11 @@ func TestParseVLESSReality(t *testing.T) {
 	}
 	testutil.Expect(t, ob, "proxy", "tag")
 	testutil.Expect(t, ob, "vless", "protocol")
-	testutil.Expect(t, ob, "nl.example.com", "settings", "vnext", 0, "address")
-	testutil.Expect(t, ob, 443, "settings", "vnext", 0, "port")
-	testutil.Expect(t, ob, testID, "settings", "vnext", 0, "users", 0, "id")
-	testutil.Expect(t, ob, "xtls-rprx-vision", "settings", "vnext", 0, "users", 0, "flow")
-	testutil.Expect(t, ob, "none", "settings", "vnext", 0, "users", 0, "encryption")
+	testutil.Expect(t, ob, "nl.example.com", "settings", "address")
+	testutil.Expect(t, ob, 443, "settings", "port")
+	testutil.Expect(t, ob, testID, "settings", "id")
+	testutil.Expect(t, ob, "xtls-rprx-vision", "settings", "flow")
+	testutil.Expect(t, ob, "none", "settings", "encryption")
 	testutil.Expect(t, ob, "tcp", "streamSettings", "network")
 	testutil.Expect(t, ob, "reality", "streamSettings", "security")
 	testutil.Expect(t, ob, "www.microsoft.com", "streamSettings", "realitySettings", "serverName")
@@ -51,7 +51,7 @@ func TestParseVLESSRealityDefaults(t *testing.T) {
 	ob, _ := mustParse(t, "vless://"+testID+"@203.0.113.7:443?security=reality&pbk=K&sni=example.org")
 	testutil.Expect(t, ob, "chrome", "streamSettings", "realitySettings", "fingerprint")
 	testutil.Expect(t, ob, "", "streamSettings", "realitySettings", "shortId")
-	if jsonx.At(ob, "settings", "vnext", 0, "users", 0, "flow") != nil {
+	if jsonx.At(ob, "settings", "flow") != nil {
 		t.Error("flow must be absent when the link has none")
 	}
 }
@@ -124,8 +124,8 @@ func TestParseVLESSTCPHTTPHeader(t *testing.T) {
 
 func TestParseVLESSIPv6AndNames(t *testing.T) {
 	ob, name := mustParse(t, "vless://"+testID+"@[2001:db8::1]:8443?security=none#v6")
-	testutil.Expect(t, ob, "2001:db8::1", "settings", "vnext", 0, "address")
-	testutil.Expect(t, ob, 8443, "settings", "vnext", 0, "port")
+	testutil.Expect(t, ob, "2001:db8::1", "settings", "address")
+	testutil.Expect(t, ob, 8443, "settings", "port")
 	if jsonx.At(ob, "streamSettings", "security") != nil {
 		t.Error("security must be absent for none")
 	}
