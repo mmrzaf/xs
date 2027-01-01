@@ -20,8 +20,15 @@ make install          # builds and copies xs to ~/.local/bin
 go build -buildvcs=false -o xs ./cmd/xs
 ```
 
-Requires Go 1.22 or newer to build, and Linux with systemd 251 or newer to run.
-The binary has no other dependencies than xray itself.
+Requires Go 1.22 or newer to build, and Linux with systemd 251 or newer and xray
+25.9.11 or newer to run.
+
+For tab completion of commands, options and outbound names in bash, add this to
+`~/.bashrc`:
+
+```sh
+eval "$(xs completion)"
+```
 
 ## Layout
 
@@ -50,6 +57,8 @@ The binary has no other dependencies than xray itself.
 - A first hop that several servers share can live in `base.json` instead.
   `use` refuses an outbound that dials through a tag defined in neither place:
   xray itself accepts such a config and then fails every connection.
+- A file may keep its server in a `vnext` or `servers` list. xray 26.12 refuses
+  that form, so xs puts the address directly into `settings` when it writes one.
 
 ## Getting started with an existing folder
 
@@ -94,13 +103,15 @@ To keep the service running after logout and start it at boot, run
 | --- | --- |
 | `xs add [name] <link\|file\|->` | Add an outbound from a `vless://` link, a JSON file (a bare outbound, a chain, or a complete Xray config), or either of those on standard input. The name defaults to the link's `#fragment` or the file name. `--force` replaces an existing one. |
 | `xs import <config>...` | Import the proxy outbound of complete Xray configs and create `base.json` if it is missing. `--force` replaces existing outbounds. |
-| `xs ls` | List outbounds. `*` marks the active one, `+chain` one with support outbounds. |
+| `xs ls` | List outbounds. `*` marks the active one, `+chain` one with support outbounds. `--names` prints only the names, for scripts. |
 | `xs use <name>` | Switch to an outbound and restart the service. |
 | `xs use --fastest [name...]` | Probe the outbounds (all by default) and switch when one is clearly faster than the active one. |
 | `xs back` | Return to the previous config. Running it again switches forward again. |
 | `xs probe [name...]` | Test outbounds and print status and latency. `--stability` adds throughput and jitter, `--json` prints JSON instead of a table. |
 | `xs doctor` | Check the config directory, outbounds, xray binary, service and generated config, and say how to fix what is wrong. |
+| `xs mv <name> <new name>` | Rename an outbound. The service is not affected, even when it is the active one. |
 | `xs rm <name>...` | Remove outbounds. The active one needs `--force`. |
+| `xs completion` | Print a bash completion script. |
 
 `xs help <command>` lists a command's options.
 
@@ -133,9 +144,9 @@ DETAIL columns explain what happened.
 
 ### Abbreviated names
 
-`use` and `probe` accept an exact outbound name or any unique part of one, in any
-case. An exact name wins; otherwise a single substring match is used. If several
-names match, xs lists them and changes nothing:
+`use`, `probe` and `mv` accept an exact outbound name or any unique part of one,
+in any case. An exact name wins. If several names match, xs lists them and
+changes nothing:
 
 ```sh
 xs use 42
@@ -197,10 +208,14 @@ probing 3 outbounds ...
 ```
 
 The latency is a cold request, including the handshake. Each outbound gets
-`--attempts` requests (default 2) and the best time counts. When all of them
-fail, DETAIL shows the reason from xray's log if there is one. On a terminal a
-single status line updates as outbounds finish; the sorted table is the only
-place results are printed. Ctrl-C prints the outbounds that were finished.
+`--attempts` requests (default 2) and the best time counts. The next request
+does not wait more than a second for the one before it, so a dead outbound costs
+little more than one `--timeout`. When all requests fail, DETAIL shows the reason
+from xray's log if there is one. When the active outbound fails and another one
+works, the last line says how to switch.
+
+On a terminal, a status line shows the progress until the sorted table is
+printed. Ctrl-C prints the outbounds that were finished.
 
 ### Choosing the fastest
 
@@ -221,33 +236,51 @@ servers answer quickly and then collapse after a few hundred kilobytes. Add
 ```
 $ xs probe --stability
 probing 3 outbounds ...
-stability: down+up, 2 MiB per direction, 5 samples, parallel 1
+stability: down+up, 2 MiB per direction, 5 samples, 1 at a time
    NAME        STATUS  LATENCY  DOWN       UP        JITTER  VERDICT      DETAIL
 *  nl-reality  ok      212ms    14.2 MB/s  9.8 MB/s  4ms     stable
-   de-ws-cdn   ok      348ms    120 KB/s   90 KB/s   180ms   throttled    down 1.9 MB/s -> 120 KB/s
+   de-ws-cdn   ok      348ms    -          -         -       broken       down: stalled after 50 KiB
    fi-grpc     fail    -        -          -         -       unreachable  timeout
 ```
 
-The test uses the same temporary xray instance as the latency check. The
-download is split into a burst window (the first 256 KiB) and a sustained
+The test has two steps, so that broken outbounds do not cost much time:
+
+1. **Check.** All outbounds are checked side by side. After the latency requests
+   each one transfers a little data, 256 KiB down and 128 KiB up. That is enough
+   to run into the filters that let small requests pass and then cut the
+   connection.
+2. **Measure.** Only the outbounds that passed are measured, one at a time,
+   because bulk transfers that share your link would measure the contention.
+
+A transfer that stands still for `--timeout` has failed, and nothing more is
+tested on that outbound. An upload shows no progress of its own, so it counts as
+standing still when it takes much longer than its check suggested.
+
+The download is split into a burst window (the first 256 KiB) and a sustained
 window (after the first 1 MiB, or after half the transfer when the cap is
 below 2 MiB). When the sustained rate falls below half the burst rate, the
 outbound is reported as throttled. Downloads are fetched in requests of at
 most 8 MiB, so `--stability-bytes 16MiB` works with the default endpoint, which
 refuses a larger `bytes` parameter. The time limit applies to the whole
-direction, not to each chunk.
+direction, not to each chunk. An outbound that is still transferring when the
+time is up is reported as slow, with the rate it had.
 
 The upload is timed until the server answers: the local proxy accepts the
 request body into its buffers long before the bytes reach the server, so write
-progress cannot measure the tunnel. The UP column is therefore an average that
-includes the connection setup and is limited by your own uplink. After the
-transfers, five small requests show whether it still answers reliably; their
-latency spread is shown in the JITTER column and lost requests in DETAIL.
+progress cannot measure the tunnel. The UP column is therefore an average. After
+the transfers, five small requests show whether the outbound still answers
+reliably; their latency spread is the JITTER column, and lost ones are in DETAIL.
 
-VERDICT is `stable`, `throttled`, `lossy` (a small request failed after the
-load), `broken` (a transfer failed) or `unreachable`. Only an outbound that
-passed the stability test is called stable; without the test the JSON `state`
-is `reachable`.
+| VERDICT | Meaning |
+| --- | --- |
+| `stable` | passed everything |
+| `throttled` | started fast and then slowed sharply |
+| `slow` | still transferring when `--stability-time` was up |
+| `lossy` | a small request failed after the load |
+| `broken` | a transfer failed |
+| `unreachable` | no request succeeded |
+
+Without `--stability`, a working outbound has the JSON `state` `reachable`.
 
 The bulk transfer goes to Cloudflare's speed-test endpoints by default:
 `https://speed.cloudflare.com/__down?bytes=...` for downloads and
@@ -276,21 +309,19 @@ without the proxy.
 
 `--json` writes one object with a `baseline` (when requested) and an
 `outbounds` array; each entry has `name`, `ok`, `state`, `latency_ms`,
-`attempts`, `failures`, and optional `down`, `up`, `jitter` and `error`. No
-progress is shown with it.
+`attempts`, `failures`, and optional `down`, `up`, `jitter` and `error`. A
+transfer that ran out of time has `timed_out`. No progress is shown with it.
 
 `xs use --fastest --stability` ranks the outbounds by their slowest sustained
-rate and only falls back to a throttled or lossy outbound when nothing better
-is reachable.
+rate and only falls back to a throttled, slow or lossy outbound when nothing
+better is reachable.
 
-A stability run is sequential (`--parallel 1`) unless you pass `--parallel`
-yourself. Parallel bulk transfers share your own uplink, so the rates would
-measure the contention instead of the servers.
+`--parallel` sets how many outbounds are checked at the same time. If you pass it
+together with `--stability`, that many are also measured at the same time.
 
-A full run moves about 4 MiB per outbound (2 MiB down and 2 MiB up), so with
-the default `--parallel 1` it can move a few tens of MiB. Lower
-`--stability-bytes` on metered or slow servers. Cloudflare can rate-limit
-repeated runs, so use your own endpoint when you check often.
+A full run moves about 4.4 MiB per working outbound: 2 MiB in each direction and
+the check. Lower `--stability-bytes` on metered or slow servers. Cloudflare can
+rate-limit repeated runs, so use your own endpoint when you check often.
 
 ## Share links
 
@@ -300,7 +331,7 @@ repeated runs, so use your own endpoint when you check often.
 | --- | --- |
 | `type` | `tcp` (also `raw`), `ws`, `grpc`, `httpupgrade`, `xhttp` (also `splithttp`). Other transports are rejected with an error. |
 | `security` | `none`, `tls`, `reality`. |
-| `encryption`, `flow` | Copied to the user entry. `encryption` defaults to `none`. |
+| `encryption`, `flow` | Copied to the settings. `encryption` defaults to `none`. |
 | `sni`, `peer`, `host` | TLS/REALITY server name: `sni`, then `peer`, then `host`, then the address when it is a domain. |
 | `fp`, `alpn` | TLS fingerprint and ALPN list. `fp` defaults to `chrome` for REALITY. |
 | `pcs`, `vcn`, `ech` | Pinned certificate hash, certificate name to verify, ECH config. |
@@ -329,15 +360,13 @@ reduced to letters, digits, `.`, `_` and `-`; when nothing usable remains it is
 - **`probe` says `connection closed`.** The server accepted the connection and
   hung up without xray logging a reason. Wrong credentials, a wrong REALITY key
   and a server that cannot reach the destination all look like this.
-- **A stability row shows `HTTP 403`.** The default Cloudflare download
-  endpoint refuses huge `bytes` parameters; `xs` chunks at 8 MiB and should not
-  hit it. A custom `--stability-url`, a blocked outbound IP or rate limiting can
-  still produce 403. Use your own endpoint.
-- **DOWN is fine, UP is zero or much slower.** The upload is limited by your
-  own uplink. Run with `--baseline` to see the direct rate, or use
-  `--stability-mode down` if you only care about download. Changing between
-  mobile networks and comparing the same outbounds is often more informative
-  than one run.
+- **A stability row shows `HTTP 403` or `HTTP 429`.** The endpoint refuses the
+  outbound's address or limits its rate. Use your own endpoint.
+- **`broken` with `stalled`, but the outbound works.** The link may pause for
+  longer than `--timeout`, as mobile networks do. Try `--timeout 15s`.
+- **DOWN is fine, UP is much slower.** The upload is limited by your own uplink.
+  Run with `--baseline` to see the direct rate, or use `--stability-mode down` if
+  you only care about download.
 - **`use --check` rolls back even though the server is up.** The server may not
   reach the verify URL. Pick another `--verify-url`, or drop `--check` to skip
   the checks.
@@ -383,4 +412,3 @@ internal/testutil   fakes and helpers used only by tests
 ## License
 
 MIT. See [LICENSE](LICENSE).
-
