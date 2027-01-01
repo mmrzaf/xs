@@ -37,6 +37,7 @@ type jsonTransfer struct {
 	Burst     float64 `json:"burst_bytes_per_second"`
 	Sustained float64 `json:"sustained_bytes_per_second"`
 	ElapsedMS int64   `json:"elapsed_ms"`
+	TimedOut  bool    `json:"timed_out,omitempty"`
 	Error     string  `json:"error,omitempty"`
 }
 
@@ -84,6 +85,7 @@ func jsonTransferOf(t *probe.Transfer) *jsonTransfer {
 		Burst:     t.Burst,
 		Sustained: t.Sustained,
 		ElapsedMS: t.Elapsed.Milliseconds(),
+		TimedOut:  t.TimedOut,
 		Error:     t.Err,
 	}
 }

@@ -14,6 +14,7 @@ const (
 	StateReachable   State = "reachable"
 	StateStable      State = "stable"
 	StateThrottled   State = "throttled"
+	StateSlow        State = "slow"
 	StateLossy       State = "lossy"
 	StateBroken      State = "broken"
 	StateUnreachable State = "unreachable"
@@ -48,6 +49,8 @@ func (r Result) State() State {
 		return StateBroken
 	case r.Down.Throttled():
 		return StateThrottled
+	case r.Down.timedOut() || r.Up.timedOut():
+		return StateSlow
 	case r.Jitter != nil && r.Jitter.Failures > 0:
 		return StateLossy
 	case r.Tested():
@@ -57,13 +60,16 @@ func (r Result) State() State {
 	}
 }
 
-// rank groups results: usable outbounds first, then throttled or lossy ones,
-// then outbounds whose transfers failed, then unreachable ones.
+// Usable reports whether the outbound carries traffic, well or not.
+func (r Result) Usable() bool { return r.rank() <= 1 }
+
+// rank groups results: usable outbounds first, then throttled, slow or lossy
+// ones, then outbounds whose transfers failed, then unreachable ones.
 func (r Result) rank() int {
 	switch r.State() {
 	case StateReachable, StateStable:
 		return 0
-	case StateThrottled, StateLossy:
+	case StateThrottled, StateSlow, StateLossy:
 		return 1
 	case StateBroken:
 		return 2
@@ -109,8 +115,8 @@ func Sort(results []Result) { slices.SortStableFunc(results, compare) }
 
 // Fastest returns the best reachable outbound. Without a stability test that
 // is the one with the lowest latency. With one, it is the one with the highest
-// sustained rate, and outbounds that throttle, lose requests or fail a
-// transfer come after the ones that hold their speed.
+// sustained rate, and outbounds that throttle, crawl, lose requests or
+// fail a transfer come after the ones that hold their speed.
 func Fastest(results []Result) (Result, bool) {
 	var best Result
 	for _, r := range results {

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"sync/atomic"
 	"time"
 )
@@ -24,7 +26,19 @@ const (
 	// MaxDownloadChunk is the largest download request the probe issues. The
 	// default Cloudflare endpoint refuses a bytes parameter above this.
 	MaxDownloadChunk = 8 << 20
+
+	// The trial transfers are large enough to run into the filters that cut a
+	// connection after some kilobytes, and small enough to run side by side.
+	trialDownload = 256 << 10
+	trialUpload   = 128 << 10
+
+	// stallBytes is the progress that proves a transfer is alive. A few stray
+	// packets do not.
+	stallBytes = 16 << 10
 )
+
+// errStalled ends a transfer that stands still.
+var errStalled = errors.New("stalled")
 
 // Stability configures the bulk transfers and the jitter series. An empty
 // DownURL or UpURL skips that direction.
@@ -35,6 +49,24 @@ type Stability struct {
 	Bytes     int64
 	Timeout   time.Duration // per direction
 	Samples   int
+	Parallel  int // outbounds measured at the same time, at least one
+}
+
+// trialURL is the download URL for a trial. An endpoint that takes the size as
+// a parameter is asked for no more than the trial reads.
+func (s *Stability) trialURL() string {
+	u, err := url.Parse(s.DownURL)
+	if err != nil {
+		return s.DownURL
+	}
+	q := u.Query()
+	size, err := strconv.ParseInt(q.Get("bytes"), 10, 64)
+	if err != nil || size <= trialDownload {
+		return s.DownURL
+	}
+	q.Set("bytes", strconv.Itoa(trialDownload))
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // Transfer is the throughput of one bulk transfer.
@@ -43,7 +75,8 @@ type Transfer struct {
 	Burst     float64 // download rate over the first burstWindow bytes
 	Sustained float64 // rate over the sustained window; uploads report the average
 	Elapsed   time.Duration
-	Err       string // empty when the transfer completed
+	TimedOut  bool   // the time limit came before the end; the rates hold for what went through
+	Err       string // why the transfer failed, empty when it did not
 }
 
 // Rate is the sustained rate, or the burst rate of a transfer that was too
@@ -68,7 +101,8 @@ func (t *Transfer) Throttled() bool {
 		t.Sustained < throttleFloor && t.Sustained < t.Burst*throttleRatio
 }
 
-func (t *Transfer) failed() bool { return t != nil && t.Err != "" }
+func (t *Transfer) failed() bool   { return t != nil && t.Err != "" }
+func (t *Transfer) timedOut() bool { return t != nil && t.TimedOut }
 
 // Baseline is a direct measurement of the bulk endpoints without a proxy. It
 // tells the caller whether the local link, rather than an outbound, is the
@@ -78,41 +112,82 @@ type Baseline struct {
 	Up   *Transfer
 }
 
-// MeasureBaseline transfers the same data as the stability test directly.
-func MeasureBaseline(ctx context.Context, s *Stability) Baseline {
+// MeasureBaseline transfers the same data as the stability test directly. A
+// transfer that stands still for the given time has failed.
+func MeasureBaseline(ctx context.Context, s *Stability, stall time.Duration) Baseline {
 	var b Baseline
-	b.Down, b.Up = s.transfer(ctx, &http.Transport{})
+	b.Down, b.Up = s.transfer(ctx, &http.Transport{}, stall, 0)
 	return b
 }
 
 // transfer runs the bulk transfers over tr. It keeps the connection alive
-// between chunks, so they do not pay for a new handshake.
-func (s *Stability) transfer(ctx context.Context, tr *http.Transport) (down, up *Transfer) {
+// between chunks, so they do not pay for a new handshake. A failed download
+// makes the upload pointless. uploadRate is the rate to expect from the upload,
+// 0 when it is not known.
+func (s *Stability) transfer(ctx context.Context, tr *http.Transport, stall time.Duration, uploadRate float64) (down, up *Transfer) {
 	defer tr.CloseIdleConnections()
 	client := newClient(tr, 0)
 	if s.DownURL != "" {
-		dctx, cancel := context.WithTimeout(ctx, s.Timeout)
-		defer cancel()
-		down = measureDownload(dctx, client, s.DownURL, s.Bytes)
+		if down = measureDownload(ctx, client, s.DownURL, s.Bytes, stall, s.Timeout); down.failed() {
+			return down, nil
+		}
 	}
 	if s.UpURL != "" {
-		uctx, cancel := context.WithTimeout(ctx, s.Timeout)
-		defer cancel()
-		up = measureUpload(uctx, client, s.UpURL, s.Bytes)
+		up = s.upload(ctx, client, stall, uploadRate)
 	}
 	return down, up
 }
 
-// measureDownload fetches up to limit bytes, in chunks the default endpoint
-// accepts, and measures the progress across all of them.
-func measureDownload(ctx context.Context, client *http.Client, url string, limit int64) *Transfer {
-	var p progress
-	for p.bytes < limit {
-		want := min(limit-p.bytes, MaxDownloadChunk)
+// upload measures the bulk upload. Nothing shows how far an upload is (see
+// measureUpload), so one that stands still is recognized by the time it takes
+// compared with what its trial promised.
+func (s *Stability) upload(ctx context.Context, client *http.Client, stall time.Duration, rate float64) *Transfer {
+	limit := s.Timeout
+	if rate > 0 {
+		expected := time.Duration(float64(s.Bytes) / rate * float64(time.Second))
+		limit = min(limit, max(stall, 3*expected))
+	}
+	up := measureUpload(ctx, client, s.UpURL, s.Bytes, limit)
+	if up.Err != errTimeout {
+		return up
+	}
+	if limit < s.Timeout {
+		up.Err = errStalled.Error()
+	} else if rate > 0 {
+		// The trial went through and was slow enough to explain this.
+		up.Err, up.TimedOut = "", true
+		up.Sustained = min(rate, float64(s.Bytes)/up.Elapsed.Seconds())
+	}
+	return up
+}
+
+// measureDownload fetches up to size bytes, in chunks the default endpoint
+// accepts, and measures the progress across all of them. It fails when nothing
+// arrives for the stall time. Data that still flows at the time limit is a
+// slow download, not a failed one.
+func measureDownload(ctx context.Context, client *http.Client, url string, size int64, stall, limit time.Duration) *Transfer {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	ctx, abort := context.WithCancelCause(ctx)
+	defer abort(nil)
+	watchdog := time.AfterFunc(stall, func() { abort(errStalled) })
+	defer watchdog.Stop()
+
+	p := progress{alive: func() { watchdog.Reset(stall) }}
+	for p.bytes < size {
+		want := min(size-p.bytes, MaxDownloadChunk)
 		n, err := p.download(ctx, client, url, want)
 		if err != nil {
 			t := p.transfer()
-			t.Err = requestError(err)
+			cause := context.Cause(ctx)
+			switch {
+			case errors.Is(cause, context.DeadlineExceeded) && p.bytes >= stallBytes:
+				t.TimedOut = true
+			case cause != nil:
+				t.Err = requestError(cause)
+			default:
+				t.Err = requestError(err)
+			}
 			return t
 		}
 		if n < want {
@@ -125,9 +200,11 @@ func measureDownload(ctx context.Context, client *http.Client, url string, limit
 
 // progress records how far a download was at each moment.
 type progress struct {
-	bytes int64
-	start time.Time
-	marks []mark
+	bytes    int64
+	start    time.Time
+	marks    []mark
+	alive    func() // called for every stallBytes that arrive
+	reported int64  // bytes at the last call
 }
 
 type mark struct {
@@ -162,6 +239,10 @@ func (p *progress) Write(b []byte) (int, error) {
 	}
 	p.bytes += int64(len(b))
 	p.marks = append(p.marks, mark{bytes: p.bytes, at: time.Since(p.start)})
+	if p.bytes-p.reported >= stallBytes {
+		p.reported = p.bytes
+		p.alive()
+	}
 	return len(b), nil
 }
 
@@ -196,7 +277,9 @@ func (p *progress) markAt(n int64) mark {
 
 // measureUpload sends size bytes and times them until the server answers: the
 // local proxy accepts the body into its buffers long before it is delivered.
-func measureUpload(ctx context.Context, client *http.Client, url string, size int64) *Transfer {
+func measureUpload(ctx context.Context, client *http.Client, url string, size int64, limit time.Duration) *Transfer {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
 	body := &uploadBody{left: size}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
 	if err != nil {

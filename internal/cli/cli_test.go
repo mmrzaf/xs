@@ -474,7 +474,7 @@ func TestProbeCommand(t *testing.T) {
 	}
 }
 
-func TestStabilityDefaultsToSequential(t *testing.T) {
+func TestStabilityMeasuresOneAtATime(t *testing.T) {
 	newOptions := func(t *testing.T, args ...string) probeOptions {
 		t.Helper()
 		var opts probeOptions
@@ -486,14 +486,11 @@ func TestStabilityDefaultsToSequential(t *testing.T) {
 		return opts.withDefaults(flags)
 	}
 
-	if opts := newOptions(t, "--stability"); opts.parallel != 1 {
-		t.Errorf("parallel = %d, want 1 for a stability run", opts.parallel)
+	if opts := newOptions(t, "--stability"); opts.parallel != defaultParallel || opts.measured != 1 {
+		t.Errorf("checks %d, measurements %d at a time, want %d and 1", opts.parallel, opts.measured, defaultParallel)
 	}
-	if opts := newOptions(t, "--stability", "--parallel", "3"); opts.parallel != 3 {
-		t.Errorf("parallel = %d, want the explicit 3", opts.parallel)
-	}
-	if opts := newOptions(t); opts.parallel != defaultParallel {
-		t.Errorf("parallel = %d, want %d without stability", opts.parallel, defaultParallel)
+	if opts := newOptions(t, "--stability", "--parallel", "3"); opts.parallel != 3 || opts.measured != 3 {
+		t.Errorf("checks %d, measurements %d at a time, want the explicit 3", opts.parallel, opts.measured)
 	}
 }
 
@@ -530,6 +527,31 @@ func TestProbeStability(t *testing.T) {
 		if err := runErr(app, "probe", append([]string{"--stability"}, append(args, "good")...)...); !errors.As(err, &usage) {
 			t.Errorf("probe %v: %v, want a usage error", args, err)
 		}
+	}
+}
+
+func TestProbeSuggestsAWorkingOutbound(t *testing.T) {
+	app, _, _ := newTestApp(t)
+	var notes bytes.Buffer
+	app.errOut = &notes
+	t.Setenv(testutil.FakeXrayEnv, "1")
+	srv := testutil.NewTarget(t, http.StatusNoContent)
+	app.mustSaveBase(t, map[string]any{})
+	for name, address := range map[string]string{"good": "good.example", "dead": "blackhole"} {
+		app.mustSave(t, name, address)
+	}
+	const hint = "switch with: xs use good"
+
+	app.mustRun(t, "use", "dead")
+	app.mustRun(t, "probe", "--url", srv.URL)
+	if !strings.Contains(notes.String(), "dead is in use but unreachable; "+hint) {
+		t.Errorf("no hint for a dead active outbound:\n%s", &notes)
+	}
+	app.mustRun(t, "use", "good")
+	notes.Reset()
+	app.mustRun(t, "probe", "--url", srv.URL)
+	if strings.Contains(notes.String(), hint) {
+		t.Errorf("hint although the active outbound works:\n%s", &notes)
 	}
 }
 

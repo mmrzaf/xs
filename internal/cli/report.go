@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"xs/internal/probe"
 )
@@ -86,8 +87,12 @@ func resultDetail(r probe.Result) string {
 		direction string
 		*probe.Transfer
 	}{{"down", r.Down}, {"up", r.Up}} {
-		if t.Transfer != nil && t.Err != "" {
+		switch {
+		case t.Transfer == nil:
+		case t.Err != "":
 			parts = append(parts, transferFailure(t.direction, t.Transfer))
+		case t.TimedOut:
+			parts = append(parts, fmt.Sprintf("%s not finished in %s", t.direction, t.Elapsed.Round(time.Second)))
 		}
 	}
 	if r.Down.Throttled() {
