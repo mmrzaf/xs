@@ -20,7 +20,9 @@ Commands:
   back                      return to the previous config
   probe [name...]           test outbounds; --stability adds throughput and jitter
   doctor                    check the installation and configuration
+  mv <name> <new name>      rename an outbound
   rm <name>...              remove outbounds
+  completion                print a bash completion script
   version                   print the version
 
 Names may be abbreviated to any unique part, in any case; rm wants them in full.
@@ -41,13 +43,15 @@ Run 'xs help <command>' for the options of a command.
 var synopses = map[string]string{
 	"add":    "add [--force] [name] <vless-link|file|->",
 	"import": "import [--force] <config.json>...",
-	"ls":     "ls",
+	"ls":     "ls [--names]",
+	"mv":     "mv <name> <new name>",
 	"use": "use [--check] <name>\n" +
 		"       xs use --fastest [--check] [--stability] [probe options] [name...]",
-	"back":   "back [--check]",
-	"probe":  "probe [--stability] [--json] [probe options] [name...]",
-	"doctor": "doctor",
-	"rm":     "rm [--force] <name>...",
+	"back":       "back [--check]",
+	"probe":      "probe [--stability] [--json] [probe options] [name...]",
+	"doctor":     "doctor",
+	"completion": "completion",
+	"rm":         "rm [--force] <name>...",
 }
 
 // usageError marks an error caused by wrong command-line usage.

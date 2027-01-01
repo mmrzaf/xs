@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -333,6 +334,64 @@ func TestRemoveAndList(t *testing.T) {
 	}
 	if names, _ := app.store.List(); len(names) != 0 {
 		t.Errorf("rm must still remove the valid names: %v", names)
+	}
+}
+
+func TestRename(t *testing.T) {
+	app, out, _ := newTestApp(t)
+	app.mustSaveBase(t, map[string]any{})
+	for _, name := range []string{"nl-reality", "de-ws"} {
+		app.mustSave(t, name, name+".example")
+	}
+	app.mustRun(t, "use", "nl-reality")
+	app.mustRun(t, "mv", "real", "amsterdam")
+	if active := app.store.Active(); active != "amsterdam" {
+		t.Errorf("active = %q, want the outbound under its new name", active)
+	}
+	if err := runErr(app, "mv", "amsterdam", "de-ws"); !errors.Is(err, store.ErrExists) {
+		t.Errorf("mv onto another outbound: %v", err)
+	}
+	if err := runErr(app, "mv", "amsterdam", "../x"); err == nil {
+		t.Error("mv accepted a name that leaves the directory")
+	}
+	out.Reset()
+	app.mustRun(t, "ls", "--names")
+	if out.String() != "amsterdam\nde-ws\n" {
+		t.Errorf("ls --names = %q", out)
+	}
+}
+
+func TestCompletion(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is not installed")
+	}
+	app, out, _ := newTestApp(t)
+	app.mustRun(t, "completion")
+	// Stands in for the installed xs.
+	const stub = `xs() {
+  case "$*" in
+  "ls --names") echo nl-reality; echo de-ws ;;
+  "--dir /other ls --names") echo elsewhere ;;
+  "help probe") printf 'usage: xs probe\n  -json\n    \tprint JSON\n  -stability\n' ;;
+  esac
+}
+`
+	for line, want := range map[string]string{
+		"xs pr":                  "probe",
+		"xs use ":                "nl-reality de-ws",
+		"xs probe --stability n": "nl-reality",
+		"xs probe --s":           "--stability",
+		"xs --dir /other use ":   "elsewhere",
+		"xs doctor ":             "",
+	} {
+		words := strings.Split(line, " ")
+		script := stub + out.String() + fmt.Sprintf("COMP_WORDS=(%s%s); COMP_CWORD=%d; _xs; echo ${COMPREPLY[*]}",
+			line, map[bool]string{true: "''"}[strings.HasSuffix(line, " ")], len(words)-1)
+		got, err := exec.Command(bash, "--norc", "-c", script).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(got)) != want {
+			t.Errorf("%q completes to %q (%v), want %q", line, got, err, want)
+		}
 	}
 }
 
